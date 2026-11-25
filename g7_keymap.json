@@ -3,6 +3,12 @@
   "device_node": "/dev/input/event10",
   "device_keyword": "GAMESIR Legion Gaming Controller G7",
   "gadget_port": 27099,
+  "stick": {
+    "deadzone": 0.35,
+    "nav_threshold": 0.6,
+    "invert_y": true,
+    "move_scale": 1.0
+  },
   "bindings": {
     "BTN_GAMEPAD": { "action": "DEFEND",  "mode": "HOLD", "desc": "A键(0x130/BTN_SOUTH) - 防御/一闪：长按格挡，点按弹反" },
     "BTN_NORTH":   { "action": "ATTACK",  "mode": "TAP",  "desc": "X键(0x133) - 普通攻击/连击" },
