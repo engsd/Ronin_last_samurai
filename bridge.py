@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-bridge.py  《浪人：末代武士》原生手柄适配 - PC 端 ADB 输入监听 & Frida RPC 桥 (v2)
+bridge.py  《浪人：末代武士》原生手柄适配 - PC 端 ADB 输入监听 & Frida RPC 桥 (v3)
 
 特性：
   - 读取 g7_keymap.json（热替换；改完重启本脚本）
   - 自动定位 adb 设备（优先无线 x.x.x.x:5555）
   - 连接 gadget（adb forward -> frida remote），加载 ronin_native_pad.js
-  - 长驻读取 getevent：EV_KEY -> 动作；EV_ABS(摇杆/十字键) -> stick() 下发
-  - 手柄热插拔：没插就等待，插上自动按设备名找新节点并开始监听
+  - 游戏重启 / Frida 会话断开：自动重连新进程
+  - 手柄热插拔：没插就等待，插上自动找新节点
+  - EV_KEY -> 动作（TAP/HOLD/REPEAT）；EV_ABS(摇杆/十字键) -> stick()
   - Ctrl+C 安全退出
 
 依赖：pip install frida==<与设备 gadget 一致版本>
@@ -31,6 +32,12 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 KEYMAP_PATH = os.path.join(BASE, "g7_keymap.json")
 PAD_JS_PATH = os.path.join(BASE, "ronin_native_pad.js")
 
+SONG = ""  # 占位
+
+
+class Reconnect(Exception):
+    pass
+
 
 def log(*a):
     print("[%s]" % time.strftime("%H:%M:%S"), *a, flush=True)
@@ -38,7 +45,10 @@ def log(*a):
 
 # ---------- adb ----------
 def list_devices():
-    out = subprocess.run(["adb", "devices"], capture_output=True, text=True).stdout
+    try:
+        out = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return []
     devs = []
     for ln in out.splitlines():
         ln = ln.strip()
@@ -53,37 +63,26 @@ def list_devices():
 def pick_serial():
     devs = list_devices()
     if not devs:
-        log("!! 没有可用的 adb 设备"); sys.exit(1)
+        return None
     wireless = [d for d in devs if ":" in d]
-    serial = wireless[0] if wireless else devs[0]
-    log("adb 设备:", devs, "-> 使用:", serial)
-    return serial
+    return wireless[0] if wireless else devs[0]
 
 
 def adb(serial, *args, **kw):
     return subprocess.run(["adb", "-s", serial, *args], **kw)
 
 
-def node_exists(serial, node):
-    if not node:
-        return False
-    try:
-        out = adb(serial, "shell", "su -c 'test -e %s && echo Y'" % node,
-                  capture_output=True, text=True, timeout=8).stdout
-        return "Y" in out
-    except Exception:
-        return False
-
-
-def detect_node(serial, keyword, fallback):
-    """解析 getevent -p，按设备名找主手柄节点；找不到返回 None（等待热插拔）。"""
+def detect_node(serial, keyword):
+    """解析 getevent -p，按设备名找主手柄节点；找不到返回 None。"""
+    if not serial:
+        return None
     try:
         out = adb(serial, "shell", "su -c 'getevent -p'",
                   capture_output=True, text=True, timeout=12).stdout
     except Exception:
         return None
-    node = None
     cur = None
+    node = None
     for ln in out.splitlines():
         m = re.match(r"add device \d+:\s+(/dev/input/event\d+)", ln.strip())
         if m:
@@ -100,12 +99,14 @@ def detect_node(serial, keyword, fallback):
 
 # ---------- frida ----------
 def connect_gadget(serial, port, js_path):
+    if not serial:
+        raise RuntimeError("no adb device")
     adb(serial, "forward", "tcp:%d" % port, "tcp:%d" % port, capture_output=True)
     addr = "127.0.0.1:%d" % port
     dev = frida.get_device_manager().add_remote_device(addr)
     procs = dev.enumerate_processes()
     if not procs:
-        log("!! gadget 没有返回进程（游戏是否在运行？）"); sys.exit(1)
+        raise RuntimeError("gadget 未返回进程（游戏未运行或未注入）")
     pid = procs[0].pid
     log("连接 gadget %s -> pid %s (%s)" % (addr, pid, procs[0].name))
     session = dev.attach(pid)
@@ -118,27 +119,38 @@ def connect_gadget(serial, port, js_path):
             p = m.get("payload")
             if isinstance(p, dict) and p.get("type") == "popup":
                 log("属性卡片弹窗打开，候选数 =", p.get("count"))
+            elif isinstance(p, dict) and p.get("type") == "popup_ui":
+                nodes = p.get("nodes", [])
+                log("弹窗UI: count=%s radio=%s" % (p.get("count"), p.get("radio")))
+                for nd in nodes[:60]:
+                    if nd.get("radio") or nd.get("button"):
+                        log("  UI d=%s name=%r radio=%s button=%s" % (nd.get("d"), nd.get("name"), nd.get("radio"), nd.get("button")))
+            elif isinstance(p, dict) and p.get("type") == "card":
+                log("选卡: index=%s / count=%s" % (p.get("index"), p.get("count")))
             else:
                 log("JS EVENT:", p)
-        else:
-            log("JS:", m.get("description") or m.get("payload"))
     script.on("message", on_msg)
     script.load()
-    for _ in range(60):
+    st = None
+    for _ in range(80):
         st = script.exports_sync.status()
         if st.get("ready"):
-            log("脚本就绪 base=%s" % st.get("base"))
-            log("已解析:", ",".join(sorted(st.get("resolved", {}).keys())))
+            log("脚本就绪 base=%s 解析:%s" % (st.get("base"), ",".join(sorted(st.get("resolved", {}).keys()))))
             break
         time.sleep(0.2)
-    else:
+    if not st or not st.get("ready"):
         log("!! 脚本未就绪:", st)
+        try:
+            session.detach()
+        except Exception:
+            pass
+        raise RuntimeError("script not ready")
     return session, script
 
 
 # ---------- 事件流 ----------
 def stream_events(serial, node, script, bindings, aliases):
-    """返回 True 表示正常 Ctrl+C 结束；False 表示流中断（需重试）。"""
+    """返回 'exit' | 'session' | 'stream'。"""
     cmd = "su -c 'getevent -l %s'" % node
     log("开始监听:", node)
     try:
@@ -146,7 +158,8 @@ def stream_events(serial, node, script, bindings, aliases):
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, bufsize=1, encoding="utf-8", errors="ignore")
     except Exception as e:
-        log("启动事件流失败:", e); return False
+        log("启动事件流失败:", e)
+        return "stream"
 
     key_re = re.compile(r"EV_KEY\s+(\w+)\s+(\S+)")
     abs_re = re.compile(r"EV_ABS\s+(\w+)\s+([0-9a-fA-F]+)")
@@ -168,9 +181,10 @@ def stream_events(serial, node, script, bindings, aliases):
             last[0], last[1] = qx, qy
             try:
                 script.exports_sync.stick(qx, qy)
-            except Exception:
-                pass
+            except Exception as e:
+                raise Reconnect("stick: %s" % e)
 
+    result = "stream"
     try:
         for line in proc.stdout:
             line = line.rstrip("\r\n")
@@ -197,27 +211,35 @@ def stream_events(serial, node, script, bindings, aliases):
                 continue
             act = b.get("action")
             mode = str(b.get("mode", "TAP")).upper()
-            out_action = (act + ("_DOWN" if is_down else "_UP")) if mode == "HOLD" else (act if is_down else None)
+            if mode == "HOLD":
+                out_action = act + ("_DOWN" if is_down else "_UP")
+                outval = 1 if is_down else 0
+            elif mode == "REPEAT":
+                out_action = act + ("_REPEAT_START" if is_down else "_REPEAT_STOP")
+                outval = (int(b.get("repeat_ms", 100)) if is_down else 0)
+            else:
+                out_action = act if is_down else None
+                outval = 1
             if not out_action:
                 continue
             t0 = time.perf_counter()
             try:
-                script.exports_sync.push_event(out_action, 1 if is_down else 0)
+                script.exports_sync.push_event(out_action, outval)
             except Exception as e:
-                log("push 失败:", e); continue
+                raise Reconnect("push: %s" % e)
             log("%-12s %-4s -> %-12s (%.1fms)" %
                 (name, "DOWN" if is_down else "UP", out_action, (time.perf_counter() - t0) * 1000))
+    except Reconnect as e:
+        log("Frida 会话失效:", e)
+        result = "session"
     except KeyboardInterrupt:
+        result = "exit"
+    finally:
         try:
             proc.terminate()
         except Exception:
             pass
-        return True
-    try:
-        proc.terminate()
-    except Exception:
-        pass
-    return False
+    return result
 
 
 def main():
@@ -226,31 +248,52 @@ def main():
     aliases = cfg.get("aliases", {})
     port = int(cfg.get("gadget_port", 27099))
     keyword = cfg.get("device_keyword", "GAMESIR")
-    fallback = cfg.get("device_node")
 
     serial = pick_serial()
-    session, script = connect_gadget(serial, port, PAD_JS_PATH)
-    try:
-        log("摇杆配置:", script.exports_sync.set_config(cfg.get("stick", {})))
-    except Exception as e:
-        log("set_config 失败:", e)
+    if not serial:
+        log("!! 没有 adb 设备"); sys.exit(1)
+    log("adb 设备:", serial)
 
-    log("=== 就绪：手柄操作 -> 游戏（Ctrl+C 退出）。等待手柄接入... ===")
+    session = None
+    script = None
     try:
         while True:
-            node = detect_node(serial, keyword, fallback)
+            if session is None:
+                serial = pick_serial() or serial
+                try:
+                    session, script = connect_gadget(serial, port, PAD_JS_PATH)
+                    try:
+                        log("摇杆配置:", script.exports_sync.set_config(cfg.get("stick", {})))
+                    except Exception:
+                        pass
+                except Exception as e:
+                    log("连接失败，2s 重试:", e)
+                    session = None; script = None
+                    time.sleep(2)
+                    continue
+
+            node = detect_node(serial, keyword)
             if not node:
-                log("未找到手柄，2 秒后重试（请插上 G7）...")
+                log("未找到手柄，2 秒后重试（插上 G7）...")
                 time.sleep(2)
                 continue
-            done = stream_events(serial, node, script, bindings, aliases)
-            if done:
+
+            r = stream_events(serial, node, script, bindings, aliases)
+            if r == "exit":
                 break
-            log("事件流中断，2 秒后重试...")
-            time.sleep(2)
+            if r == "session":
+                try:
+                    session.detach()
+                except Exception:
+                    pass
+                session = None; script = None
+                log("会话已断开，准备重连...")
+                time.sleep(2)
+            # r == "stream": 复用同一 session，重新找节点/重启流
     finally:
         try:
-            session.detach()
+            if session is not None:
+                session.detach()
         except Exception:
             pass
         log("已退出。")

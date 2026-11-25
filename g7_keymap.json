@@ -17,7 +17,7 @@
     "BTN_TL":      { "action": "SKILL_1", "mode": "TAP",  "desc": "LB键(0x136) - 重击" },
     "BTN_TR":      { "action": "DEFEND",  "mode": "HOLD", "desc": "RB键(0x137) - 格挡/一闪：长按格挡，轻点弹反" },
     "BTN_TL2":     { "action": "SKILL_1", "mode": "TAP",  "desc": "LT键(0x138) - 重击(扳机)" },
-    "BTN_TR2":     { "action": "ATTACK",  "mode": "TAP",  "desc": "RT键(0x139) - 普通攻击" }
+    "BTN_TR2":     { "action": "ATTACK",  "mode": "REPEAT", "repeat_ms": 100, "desc": "RT键(0x139) - 普攻连点(长按每100ms)" }
   },
   "aliases": {
     "BTN_SOUTH": "BTN_GAMEPAD",
