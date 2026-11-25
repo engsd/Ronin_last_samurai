@@ -37,7 +37,8 @@
     gchandleNew: nf("il2cpp_gchandle_new", "uint32", ["pointer", "int"]),
     wbarrier: nf("il2cpp_gc_wbarrier_set_field", "void", ["pointer", "pointer", "pointer"]),
     methFromName: nf("il2cpp_class_get_method_from_name", "pointer", ["pointer", "pointer", "int"]),
-    clsName: nf("il2cpp_class_get_name", "pointer", ["pointer"])
+    clsName: nf("il2cpp_class_get_name", "pointer", ["pointer"]),
+    objClass: nf("il2cpp_object_get_class", "pointer", ["pointer"])
   };
 
   var STATE = {
@@ -56,6 +57,10 @@
     popupTs: 0, cardCount: 0, cardIndex: 0, navDir: 0, lastSelect: -1,
     radioInst: null, radioFn: null, popupSeen: null, highlightOk: false,
     cardObjs: null, lastScale: 0,
+    // 通用 UI 焦点层
+    lastPlayerUpdate: 0, lastScan: 0, lmTicks: 0, topLayerName: "", lastHomeFind: 0,
+    uiMode: false, uiButtons: null, uiIndex: 0, uiNavDir: 0,
+    homeActive: false, homeUI: null,
     // 配置
     deadzone: 0.35, navThreshold: 0.6, invertY: true, moveScale: 1.0
   };
@@ -63,6 +68,8 @@
   var Q = [];
   var HANDLER = null;
   var POPUP = null;
+  var MANAGER = null;
+  var HOMEUI = null;
   var fn = {};
   var ACTION = {};
   var U = { ready: false };
@@ -150,6 +157,15 @@
       U.tButton = U.buttonCls ? api.typeGetObject(api.classGetType(U.buttonCls)) : null;
       U.click = U.buttonCls ? methodAddr(U.buttonCls, "ProcessClick", 0) : null;
       U.fClick = U.click ? new NativeFunction(U.click, "void", ["pointer"]) : null;
+      var ext = getImageByName("Externals.dll");
+      U.labelCls = ext ? getClassIn(ext, "", "UILabel") : null;
+      U.tLabel = U.labelCls ? api.typeGetObject(api.classGetType(U.labelCls)) : null;
+      U.textM = U.labelCls ? methodAddr(U.labelCls, "get_text", 0) : null;
+      U.fText = U.textM ? new NativeFunction(U.textM, "pointer", ["pointer"]) : null;
+      U.find = methodAddr(G, "Find", 1);
+      U.fFind = U.find ? new NativeFunction(U.find, "pointer", ["pointer"]) : null;
+      U.homeCls = getClassIn(getImage(), "Kengo", "HomeUI");
+      U.tHome = U.homeCls ? api.typeGetObject(api.classGetType(U.homeCls)) : null;
       U.ready = true;
       return true;
     } catch (e) { STATE.lastErr = "initUnity: " + e; return false; }
@@ -208,6 +224,128 @@
     if (!ok && fn.select && POPUP && !POPUP.isNull()) {
       try { fn.select(POPUP, STATE.cardIndex); } catch (e) {}
     }
+  }
+  function collectButtons(tr, depth, parent, out, budget) {
+    if (!tr || tr.isNull() || depth > 8 || budget.n <= 0) return;
+    budget.n--;
+    try {
+      var go = U.fGo(tr);
+      var nm = U.fNm ? il2cppStr(U.fNm(go)) : "";
+      var inH = U.fAct ? U.fAct(go) : 1;
+      var wb = compOf(go, U.tButton);
+      if (wb && inH === 1 && nm !== "Modal") {
+        var en = 1; try { en = wb.add(0x90).readU8(); } catch (e) {}
+        if (en) out.push({ wb: wb, tr: tr, parent: parent, name: nm });
+      }
+      var cc = U.fCc(tr);
+      for (var i = 0; i < cc && budget.n > 0; i++) collectButtons(U.fCh(tr, i), depth + 1, nm, out, budget);
+    } catch (e) {}
+  }
+  function applyUiScale() {
+    if (!U.fScale || !STATE.uiButtons || !STATE.uiButtons.length) return;
+    try {
+      for (var i = 0; i < STATE.uiButtons.length; i++) {
+        var s = (i === STATE.uiIndex) ? 1.12 : 1.0;
+        U.fScale(STATE.uiButtons[i].tr, s, s, 1.0);
+      }
+      STATE.highlightOk = true; STATE.lastScale = Date.now();
+    } catch (e) { STATE.highlightOk = false; }
+  }
+  function confirmUi() {
+    if (!STATE.uiButtons || !STATE.uiButtons[STATE.uiIndex]) return false;
+    try { if (U.fClick) { U.fClick(STATE.uiButtons[STATE.uiIndex].wb); return true; } } catch (e) {}
+    return false;
+  }
+  // 现场重扫当前顶层 UI（不跨帧缓存对象），返回可交互按钮
+  function buildUiList() {
+    try {
+      if (!initUnity() || !MANAGER || !fn.topLayer) return [];
+      var top = fn.topLayer(MANAGER);
+      if (!top || top.isNull()) return [];
+      var tr = U.fTr(top);
+      var all = [];
+      collectButtons(tr, 0, "", all, { n: 1500 });
+      STATE.battleBtn = null; STATE.battleBtnName = null;
+      STATE.confirmBtn = null; STATE.confirmBtnName = null;
+      if (U.fText && all.length) {
+        for (var i = 0; i < all.length; i++) { try { all[i].label = findLabel(all[i].tr, 0, { n: 20 }); } catch (e) {} }
+        for (var b = 0; b < all.length; b++) {
+          var lab = all[b].label || "";
+          if (!STATE.battleBtn && lab.indexOf("战斗") >= 0) { STATE.battleBtn = all[b].wb; STATE.battleBtnName = lab; }
+          if (!STATE.confirmBtn && (lab.indexOf("确认") >= 0 || lab.indexOf("確定") >= 0 || lab.indexOf("确定") >= 0 || lab === "OK" || lab.indexOf("回归") >= 0 || lab.indexOf("返回") >= 0 || lab.indexOf("继续") >= 0 || lab.indexOf("关闭") >= 0)) {
+            STATE.confirmBtn = all[b].wb; STATE.confirmBtnName = lab;
+          }
+        }
+      }
+      var groups = {}, best = null, bestN = 0;
+      for (var j = 0; j < all.length; j++) { var p = all[j].parent; if (!groups[p]) groups[p] = []; groups[p].push(all[j]); }
+      for (var g in groups) { if (groups[g].length > bestN) { best = groups[g]; bestN = groups[g].length; } }
+      var focus = (best && bestN >= 2) ? best : all;
+      STATE.uiButtons = focus;
+      if (STATE.uiIndex >= focus.length) STATE.uiIndex = 0;
+      return focus;
+    } catch (e) { STATE.lastErr = "buildUiList: " + e; return []; }
+  }
+  function confirmSmart() {
+    buildUiList();
+    if (STATE.confirmBtn && U.fClick) { try { U.fClick(STATE.confirmBtn); return true; } catch (e) {} }
+    return confirmUi();
+  }
+  // 轻量：只判断模式/顶层/主界面，不碰 UI 对象（避免悬空指针）
+  function scanUI() {
+    try {
+      if (!MANAGER || MANAGER.isNull() || !fn.topLayer || !initUnity()) { STATE.uiMode = false; return; }
+      var top = fn.topLayer(MANAGER);
+      var now = Date.now();
+      if (!top || top.isNull()) { STATE.uiMode = false; STATE.topLayerName = ""; STATE.homeActive = false; return; }
+      var klass = api.objClass ? api.objClass(top) : null;
+      var cname = klass ? rs(api.clsName(klass)) : "";
+      STATE.topLayerName = cname;
+      if (cname === "HomeUI") { HOMEUI = top; STATE.homeActive = true; }
+      else if (cname === "LobbyUI") {
+        var hh = findHomeFromTabs(top);
+        var ha = false;
+        if (hh) { try { var hgo = U.fGo(hh); ha = U.fAct ? (U.fAct(hgo) === 1) : true; } catch (e) {} }
+        if (hh) HOMEUI = hh;
+        STATE.homeActive = ha;
+      } else {
+        STATE.homeActive = false;
+      }
+      if (popupOpen()) { STATE.uiMode = false; return; }
+      var isPopup = cname.indexOf("Popup") >= 0;
+      STATE.isPopup = isPopup;
+      STATE.uiMode = !STATE.homeActive && (isPopup || (now - STATE.lastPlayerUpdate > 300));
+    } catch (e) { STATE.lastErr = "scanUI: " + e; }
+  }
+  function findLabel(tr, depth, budget) {
+    if (!tr || tr.isNull() || depth > 4 || budget.n <= 0 || !U.tLabel) return "";
+    budget.n--;
+    try {
+      var go = U.fGo(tr);
+      var lb = compOf(go, U.tLabel);
+      if (lb) { try { return il2cppStr(U.fText(lb)); } catch (e) {} }
+      var cc = U.fCc(tr);
+      for (var i = 0; i < cc && budget.n > 0; i++) { var r = findLabel(U.fCh(tr, i), depth + 1, budget); if (r) return r; }
+    } catch (e) {}
+    return "";
+  }
+  function findHomeFromTabs(top) {
+    try {
+      if (ACTION.mTabsOff === null || ACTION.mTabsOff === undefined) return null;
+      var list = top.add(ACTION.mTabsOff).readPointer();
+      if (!list || list.isNull()) return null;
+      var arr = list.add(0x10).readPointer();
+      var size = list.add(0x18).readInt();
+      if (!arr || arr.isNull() || size <= 0 || size > 128) return null;
+      for (var i = 0; i < size; i++) {
+        var el = arr.add(0x20 + i * Process.pointerSize).readPointer();
+        if (!el || el.isNull()) continue;
+        var c = api.objClass ? api.objClass(el) : null;
+        var cn = c ? rs(api.clsName(c)) : "";
+        if (cn === "HomeUI") return el;
+      }
+    } catch (e) {}
+    return null;
   }
   function dumpNodes(tr, depth, out, budget) {
     if (!tr || tr.isNull() || depth > 6 || budget.n <= 0) return;
@@ -325,10 +463,47 @@
       }
     } catch (e) { STATE.lastErr = "popup: " + e; }
 
+    // ---- 全局 UI 管理器：每帧 tick + 顶层 UI ----
+    try {
+      var lmc = getClassIn(img, "LmgLib", "LUILayerManager");
+      if (lmc) {
+        ACTION.lmUpdate = methodAddr(lmc, "Update", 0);
+        ACTION.lmTop = methodAddr(lmc, "get_TopLayer", 0);
+        if (ACTION.lmTop) fn.topLayer = new NativeFunction(ACTION.lmTop, "pointer", ["pointer"]);
+        if (ACTION.lmUpdate) {
+          Interceptor.attach(ACTION.lmUpdate, {
+            onEnter: function (a) { MANAGER = a[0]; STATE.lmTicks++; },
+            onLeave: function () { drain(); scanUI(); }
+          });
+        }
+      }
+    } catch (e) { STATE.lastErr = "lm: " + e; }
+
+    // ---- 主界面 HomeUI.StartBattle（X=战斗）----
+    try {
+      var hc = getClassIn(img, "Kengo", "HomeUI");
+      if (hc) {
+        ACTION.startBattle = methodAddr(hc, "StartBattle", 0);
+        if (ACTION.startBattle) fn.startBattle = new NativeFunction(ACTION.startBattle, "void", ["pointer"]);
+        ACTION.homeEnable = methodAddr(hc, "OnEnable", 0);
+        ACTION.homeInit = methodAddr(hc, "Init", 0);
+        if (ACTION.homeEnable) Interceptor.attach(ACTION.homeEnable, { onEnter: function (a) { HOMEUI = a[0]; } });
+        if (ACTION.homeInit) Interceptor.attach(ACTION.homeInit, { onEnter: function (a) { HOMEUI = a[0]; } });
+      }
+      var lc = getClassIn(img, "Kengo", "LobbyUI");
+      if (lc) { var mf = fieldOf(lc, "mTabs"); ACTION.mTabsOff = mf ? api.fldOff(mf) : null; }
+      var fac = getClassIn(img, "Kengo", "FreeAbilityPopupUI");
+      if (fac) {
+        ACTION.abilityConfirm = methodAddr(fac, "AbilityConfirm", 0);
+        if (ACTION.abilityConfirm) fn.abilityConfirm = new NativeFunction(ACTION.abilityConfirm, "void", ["pointer"]);
+      }
+    } catch (e) { STATE.lastErr = "home: " + e; }
+
     if (!ACTION.update) throw new Error("no PlayerInputHandler.Update");
     Interceptor.attach(ACTION.update, {
       onEnter: function (a) {
         HANDLER = a[0]; STATE.handler = HANDLER; STATE.updates++;
+        STATE.lastPlayerUpdate = Date.now();
         installDelegate();
       },
       onLeave: function () { drain(); tickRepeat(); }
@@ -401,6 +576,8 @@
   function tickRepeat() {
     if (!STATE.repeat.active) return;
     if (popupOpen()) return;
+    if (STATE.uiMode) return;
+    if (!HANDLER || HANDLER.isNull()) return;
     var now = Date.now();
     if (now - STATE.repeat.last >= STATE.repeat.interval) {
       STATE.repeat.last = now;
@@ -410,7 +587,7 @@
   }
 
   function drain() {
-    if (!STATE.ready || !HANDLER || HANDLER.isNull()) return;
+    if (!STATE.ready) return;
     STATE.queue = Q.length;
     while (Q.length) {
       var it = Q.shift();
@@ -423,12 +600,22 @@
     STATE.queue = 0;
   }
 
+  function hasHandler() { return HANDLER && !HANDLER.isNull(); }
   function exec(action, value) {
     switch (action) {
-      case "ATTACK": if (fn.atkDown) fn.atkDown(HANDLER); if (fn.atkUp) fn.atkUp(HANDLER); break;
-      case "ATTACK_DOWN": if (fn.atkDown) fn.atkDown(HANDLER); break;
-      case "ATTACK_UP": if (fn.atkUp) fn.atkUp(HANDLER); break;
+      case "ATTACK":
+        if (STATE.homeActive && HOMEUI && !HOMEUI.isNull() && fn.startBattle) { try { fn.startBattle(HOMEUI); } catch (e) {} break; }
+        if (STATE.uiMode) {
+          buildUiList();
+          if (STATE.battleBtn && U.fClick) { try { U.fClick(STATE.battleBtn); } catch (e) {} }
+          break;
+        }
+        if (!hasHandler()) break;
+        if (fn.atkDown) fn.atkDown(HANDLER); if (fn.atkUp) fn.atkUp(HANDLER); break;
+      case "ATTACK_DOWN": if (STATE.uiMode || !hasHandler()) break; if (fn.atkDown) fn.atkDown(HANDLER); break;
+      case "ATTACK_UP": if (STATE.uiMode || !hasHandler()) break; if (fn.atkUp) fn.atkUp(HANDLER); break;
       case "ATTACK_REPEAT_START":
+        if (STATE.uiMode || !hasHandler()) break;
         STATE.repeat.active = true;
         STATE.repeat.interval = (value && value > 0) ? value : 100;
         STATE.repeat.last = 0;
@@ -436,22 +623,29 @@
       case "ATTACK_REPEAT_STOP": STATE.repeat.active = false; break;
       case "DEFEND_DOWN":
         if (popupOpen()) { confirmCard(); break; }
+        if (STATE.uiMode) { confirmSmart(); break; }
+        if (!hasHandler()) break;
         STATE.defKey = true; reconcileDefense(); break;
-      case "DEFEND_UP": STATE.defKey = false; reconcileDefense(); break;
+      case "DEFEND_UP": if (STATE.uiMode) break; STATE.defKey = false; reconcileDefense(); break;
       case "DEFEND":
         if (popupOpen()) { confirmCard(); break; }
+        if (STATE.uiMode) { confirmSmart(); break; }
+        if (!hasHandler()) break;
         STATE.defKey = true; reconcileDefense(); STATE.defKey = false; reconcileDefense(); break;
-      case "FEVER": if (fn.fever) fn.fever(HANDLER, 1); break;
-      case "SKILL_1": { var a1 = getMAction(); if (!a1) throw new Error("mAction unresolved"); if (fn.heavy) fn.heavy(a1); break; }
-      case "SKILL_2": { var a2 = getMAction(); if (!a2) throw new Error("mAction unresolved"); if (fn.dash) fn.dash(a2); break; }
+      case "FEVER": if (!hasHandler()) break; if (fn.fever) fn.fever(HANDLER, 1); break;
+      case "SKILL_1": { if (!hasHandler()) break; var a1 = getMAction(); if (!a1) throw new Error("mAction unresolved"); if (fn.heavy) fn.heavy(a1); break; }
+      case "SKILL_2": { if (!hasHandler()) break; var a2 = getMAction(); if (!a2) throw new Error("mAction unresolved"); if (fn.dash) fn.dash(a2); break; }
       case "RECONCILE": reconcileDefense(); break;
-      case "HIGHLIGHT_CARD":
-        STATE.cardIndex = value | 0;
-        applyCardScale();
+      case "HIGHLIGHT_CARD": STATE.cardIndex = value | 0; applyCardScale(); break;
+      case "UI_NAV":
+        buildUiList();
+        if (STATE.uiButtons && STATE.uiButtons.length) {
+          var nn = STATE.uiButtons.length;
+          if (value < 0) STATE.uiIndex = (STATE.uiIndex - 1 + nn) % nn; else STATE.uiIndex = (STATE.uiIndex + 1) % nn;
+          applyUiScale();
+        }
         break;
-      case "SELECT_CARD":
-        if (fn.select && POPUP && !POPUP.isNull()) { STATE.lastSelect = value | 0; fn.select(POPUP, value | 0); }
-        break;
+      case "SELECT_CARD": if (fn.select && POPUP && !POPUP.isNull()) { STATE.lastSelect = value | 0; fn.select(POPUP, value | 0); } break;
       default: throw new Error("unknown action " + action);
     }
   }
@@ -494,6 +688,24 @@
       return { mode: "nav", dir: dir, index: STATE.cardIndex, count: STATE.cardCount };
     }
 
+    if (STATE.uiMode) {
+      if (STATE.defStick) { STATE.defStick = false; Q.push({ action: "RECONCILE", ts: Date.now() }); }
+      STATE.stickActive = false;
+      setMoveBuf(false, 0, 0);
+      var ud = 0;
+      if (x <= -STATE.navThreshold) ud = -1;
+      else if (x >= STATE.navThreshold) ud = 1;
+      else if (y <= -STATE.navThreshold) ud = -2;
+      else if (y >= STATE.navThreshold) ud = 2;
+      if (ud !== STATE.uiNavDir) {
+        STATE.uiNavDir = ud;
+        if (ud !== 0) Q.push({ action: "UI_NAV", value: (ud < 0 ? -1 : 1), ts: Date.now() });
+      }
+      STATE.queue = Q.length;
+      return { mode: "ui", index: STATE.uiIndex, count: STATE.uiButtons ? STATE.uiButtons.length : 0 };
+    }
+    STATE.uiNavDir = 0;
+
     STATE.navDir = 0;
     var active = mag > STATE.deadzone;
     if (active) {
@@ -535,7 +747,10 @@
         repeat: STATE.repeat.active,
         popupOpen: popupOpen(), cardCount: STATE.cardCount, cardIndex: STATE.cardIndex,
         hasRadio: !!STATE.radioInst, highlightOk: STATE.highlightOk, lastSelect: STATE.lastSelect,
-        cards: STATE.cardObjs ? STATE.cardObjs.length : 0
+        cards: STATE.cardObjs ? STATE.cardObjs.length : 0,
+        uiMode: STATE.uiMode, uiCount: STATE.uiButtons ? STATE.uiButtons.length : 0, uiIndex: STATE.uiIndex,
+        homeActive: STATE.homeActive, topLayer: STATE.topLayerName, lmTicks: STATE.lmTicks,
+        battleBtnName: STATE.battleBtnName || null, confirmBtnName: STATE.confirmBtnName || null
       };
     },
     pushEvent: function (action, value) { Q.push({ action: action, value: value, ts: Date.now() }); STATE.queue = Q.length; return Q.length; },
