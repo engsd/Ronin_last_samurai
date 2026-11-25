@@ -19,3 +19,6 @@ dnSpy-net-win64/
 
 # ---- 设备上提取的他人脚本（本地参考，不入库）----
 reference/
+
+native/build/
+native/third_party/
