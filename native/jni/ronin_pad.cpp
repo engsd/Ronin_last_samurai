@@ -13,6 +13,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <link.h>
+#include <poll.h>
+#include <signal.h>
 #include <errno.h>
 #include <time.h>
 #include <cstdio>
@@ -35,6 +38,7 @@
 #define LOG_TAG "RoninPad"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 
 static const char *TARGET_PKG = "com.dreamotion.ronin";
 static const char *CONFIG_PATH = "/storage/emulated/0/Android/data/com.dreamotion.ronin/files/g7_keymap.json";
@@ -142,39 +146,134 @@ static int recv_fd(int sock) {
     return fd;
 }
 
+// 设备是否真的像一个手柄：同时具备 BTN_SOUTH(A) 与 BTN_START
+static bool has_gamepad_keys(int fd) {
+    unsigned long keys[(KEY_MAX / (8 * sizeof(unsigned long))) + 2];
+    memset(keys, 0, sizeof(keys));
+    if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) < 0) return false;
+    const unsigned long bits = 8 * sizeof(unsigned long);
+    auto has = [&](int code) -> bool {
+        return (keys[code / bits] >> (code % bits)) & 1UL;
+    };
+    return has(BTN_SOUTH) && has(BTN_START);
+}
+
+static bool name_is_pad(const char *n) {
+    static const char *kws[] = {"GAMESIR", "GameSir", "Legion", "Xbox", "XInput",
+                                "DualSense", "DualShock", "Wireless Controller",
+                                "8BitDo", "Gamepad", "JOYSTICK", "Joystick"};
+    for (size_t i = 0; i < sizeof(kws) / sizeof(kws[0]); i++)
+        if (strstr(n, kws[i])) return true;
+    return false;
+}
+
+// 两段式：名字命中优先；否则退回"具备手柄按键"的第一个设备
 static int open_gamepad() {
+    int cand = -1;
+    char seen[384] = {0};
     for (int i = 0; i < 32; i++) {
         char p[32];
         snprintf(p, sizeof(p), "/dev/input/event%d", i);
         int fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
         char name[256] = {0};
-        if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0) {
-            if (strstr(name, "GAMESIR Legion Gaming Controller G7") || strstr(name, "GAMESIR")) {
-                LOGI("companion open %s (%s)", p, name);
-                return fd;
-            }
+        if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) < 0) { close(fd); continue; }
+        bool pad = has_gamepad_keys(fd);
+        if (pad) {
+            size_t used = strlen(seen);
+            if (used < sizeof(seen) - 1)
+                snprintf(seen + used, sizeof(seen) - used, " [%d:%s]", i, name);
         }
+        if (pad && name_is_pad(name)) {
+            LOGI("companion pick %s (%s)", p, name);
+            if (cand >= 0) close(cand);
+            return fd;
+        }
+        if (pad && cand < 0) { cand = fd; continue; }
         close(fd);
     }
+    if (cand >= 0) { LOGI("companion fallback gamepad%s", seen); return cand; }
+    LOGI("companion no gamepad; pads found:%s", seen[0] ? seen : " (none)");
     return -1;
 }
 
+// 在 root 侧把 evdev 事件泵进 pipe。
+// 不能让 App 直接持有 /dev/input/eventX 的 fd：SELinux 的 file_receive 检查
+// 会拒绕 zygote / untrusted_app 读 input_device（实测 avc denied { read }）。
+// 手柄拔出后不关 pipe，继续等新设备，这样热插拔不需要重连。
+static void pump_pad(int pad, int out) {
+    uint8_t buf[sizeof(struct input_event) * 16];
+    for (;;) {
+        if (pad < 0) {
+            for (int i = 0; i < 120; i++) {
+                pad = open_gamepad();
+                if (pad >= 0) { LOGI("companion: pad reattached fd=%d", pad); break; }
+                usleep(500 * 1000);
+            }
+            if (pad < 0) { LOGI("companion: no pad for 60s, stop streaming"); return; }
+        }
+        struct pollfd pfd;
+        pfd.fd = pad;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 1000);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            LOGI("companion: poll err=%d", errno);
+            close(pad); pad = -1; continue;
+        }
+        if (pr == 0) continue;
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            LOGI("companion: pad unplugged");
+            close(pad); pad = -1; continue;
+        }
+        ssize_t rd = read(pad, buf, sizeof(buf));
+        if (rd <= 0) {
+            if (rd < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            LOGI("companion: pad read err=%d", errno);
+            close(pad); pad = -1; continue;
+        }
+        size_t cnt = (size_t) rd / sizeof(struct input_event);
+        for (size_t k = 0; k < cnt; k++) {
+            // 单条写入：小于 PIPE_BUF，保证原子不拆包
+            ssize_t w = write(out, buf + k * sizeof(struct input_event), sizeof(struct input_event));
+            if (w != (ssize_t) sizeof(struct input_event)) {
+                LOGI("companion: pipe write failed err=%d, client gone", errno);
+                return;
+            }
+        }
+    }
+}
+
 static void companion_handler(int client) {
+    signal(SIGPIPE, SIG_IGN);   // App 死了写 pipe 会 EPIPE，不能让 companion 被信号杀掉
     for (;;) {
         char req;
         ssize_t n = recv(client, &req, 1, 0);
         if (n <= 0) break;
-        int fd = open_gamepad();
-        char st = fd >= 0 ? 1 : 0;
+        int pad = open_gamepad();
+        char st = pad >= 0 ? 1 : 0;
         if (send(client, &st, 1, 0) != 1) {
-            if (fd >= 0) close(fd);
+            if (pad >= 0) close(pad);
             break;
         }
-        if (fd >= 0) {
-            send_fd(client, fd);
-            close(fd);
+        if (pad < 0) continue;
+        int pp[2] = {-1, -1};
+        if (pipe(pp) != 0) {
+            LOGI("companion: pipe err=%d", errno);
+            close(pad);
+            continue;
         }
+        if (send_fd(client, pp[0]) <= 0) {
+            LOGI("companion: send_fd failed err=%d", errno);
+            close(pp[0]); close(pp[1]); close(pad);
+            break;
+        }
+        close(pp[0]);
+        LOGI("companion: streaming events into pipe");
+        pump_pad(pad, pp[1]);
+        close(pp[1]);
+        if (pad >= 0) close(pad);
     }
     close(client);
 }
@@ -265,6 +364,8 @@ static Il2CppClass *g_cls_object = nullptr;
 
 static Il2CppObject *g_t_winebutton = nullptr;
 static Il2CppObject *g_t_uilabel = nullptr;
+static uint32_t g_t_winebutton_handle = 0;
+static uint32_t g_t_uilabel_handle = 0;
 
 static void *g_pih_update = nullptr;
 static void *g_lm_update = nullptr;
@@ -312,7 +413,7 @@ static Il2CppImage *image_by_name(const char *want) {
 static Il2CppClass *get_class(Il2CppImage *img, const char *ns, const char *name) {
     if (!img) return nullptr;
     Il2CppClass *k = g_class_from_name(img, ns, name);
-    if (k) g_class_init(k);
+    if (k && g_class_init) g_class_init(k);
     return k;
 }
 
@@ -381,20 +482,48 @@ static bool is_battle_label(const std::u16string &s) {
 }
 
 // ---------------- resolve ----------------
+// 用 dl_iterate_phdr 拿 il2cpp 的绝对路径 + 句柄。
+// 不能依赖 dlopen("libil2cpp.so")：本 .so 是 Zygisk 注入的，不属于任何 linker
+// namespace，按 so 名查找会落到默认 namespace 而找不到 App 的 lib 目录。
+static void *g_il2cpp_base = nullptr;
+
+static int phdr_find_cb(struct dl_phdr_info *info, size_t, void *data) {
+    if (!info->dlpi_name || !info->dlpi_name[0]) return 0;
+    if (!strstr(info->dlpi_name, "libil2cpp.so")) return 0;
+    snprintf((char *) data, 512, "%s", info->dlpi_name);
+    g_il2cpp_base = (void *) info->dlpi_addr;
+    return 1;
+}
+
+static bool find_il2cpp_path(char *out, size_t cap) {
+    (void) cap;
+    out[0] = 0;
+    g_il2cpp_base = nullptr;
+    dl_iterate_phdr(phdr_find_cb, out);
+    return out[0] != 0;
+}
+
+
+
 static bool wait_and_open_il2cpp() {
-    for (int i = 0; i < 1500; i++) {
-        FILE *f = fopen("/proc/self/maps", "r");
-        if (f) {
-            char line[512];
-            bool found = false;
-            while (fgets(line, sizeof(line), f)) {
-                if (strstr(line, "libil2cpp.so")) { found = true; break; }
-            }
-            fclose(f);
-            if (found) {
+    for (int i = 0; i < 600; i++) {
+        char path[512];
+        if (find_il2cpp_path(path, sizeof(path))) {
+            dlerror();
+            g_libil2cpp = dlopen(path, RTLD_NOW);
+            if (!g_libil2cpp) {
+                LOGE("dlopen(%s) failed: %s", path, dlerror() ? dlerror() : "?");
+                dlerror();
                 g_libil2cpp = dlopen("libil2cpp.so", RTLD_NOW);
-                if (g_libil2cpp) return true;
+                if (!g_libil2cpp)
+                    LOGE("dlopen by soname failed: %s", dlerror() ? dlerror() : "?");
             }
+            if (g_libil2cpp) {
+                LOGI("il2cpp opened: %s", path);
+                return true;
+            }
+        } else if (i % 25 == 0) {
+            LOGI("waiting libil2cpp... %d", i);
         }
         usleep(200 * 1000);
     }
@@ -402,14 +531,24 @@ static bool wait_and_open_il2cpp() {
 }
 
 static bool bind_syms() {
-#define BIND(var, name) do { var = (decltype(var)) dlsym(g_libil2cpp, name); if (!var) { LOGE("missing %s", name); return false; } } while (0)
+// 句柄失败时退回全局符号表（libil2cpp 若以 RTLD_GLOBAL 加载则可直接命中）
+#define BIND(var, name) do { \
+        var = (decltype(var)) dlsym(g_libil2cpp, name); \
+        if (!var) var = (decltype(var)) dlsym(RTLD_DEFAULT, name); \
+        if (!var) { LOGE("missing %s (%s)", name, dlerror() ? dlerror() : "?"); return false; } \
+    } while (0)
     BIND(g_domain_get, "il2cpp_domain_get");
     BIND(g_thread_attach, "il2cpp_thread_attach");
     BIND(g_domain_get_assemblies, "il2cpp_domain_get_assemblies");
     BIND(g_assembly_get_image, "il2cpp_assembly_get_image");
     BIND(g_image_get_name, "il2cpp_image_get_name");
     BIND(g_class_from_name, "il2cpp_class_from_name");
-    BIND(g_class_init, "il2cpp_class_init");
+    // Unity 6 已移除 il2cpp_class_init，改名为 il2cpp_runtime_class_init；再没有则降级为不显式初始化
+    g_class_init = (decltype(g_class_init)) dlsym(g_libil2cpp, "il2cpp_class_init");
+    if (!g_class_init)
+        g_class_init = (decltype(g_class_init)) dlsym(g_libil2cpp, "il2cpp_runtime_class_init");
+    if (!g_class_init)
+        LOGE("no class_init symbol, rely on implicit init");
     BIND(g_class_get_name, "il2cpp_class_get_name");
     BIND(g_class_get_fields, "il2cpp_class_get_fields");
     BIND(g_field_get_name, "il2cpp_field_get_name");
@@ -479,6 +618,11 @@ static bool resolve_all() {
 
     g_t_winebutton = type_object(g_cls_winebutton);
     g_t_uilabel = type_object(g_cls_uilabel);
+    // 必须钉住：System.Type 是托管对象，不 rooting 会被 GC 回收，
+    // 之后拿裸指针当 Type 传给 GetComponent 会读到已释放内存
+    if (g_t_winebutton) g_t_winebutton_handle = g_gchandle_new(g_t_winebutton, true);
+    if (g_t_uilabel) g_t_uilabel_handle = g_gchandle_new(g_t_uilabel, true);
+    LOGI("type handles wb=%u label=%u", g_t_winebutton_handle, g_t_uilabel_handle);
 
     if (FieldInfo *f = find_field(g_cls_pih, "mAction")) g_action_off = g_field_get_offset(f);
     if (FieldInfo *f = find_field(g_cls_pih, "mDefenseMoveGetter")) g_movenget_off = g_field_get_offset(f);
@@ -517,7 +661,7 @@ static void build_delegate() {
     Il2CppType *t = g_field_get_type(f);
     Il2CppClass *fk = g_class_from_type(t);
     if (!fk) return;
-    g_class_init(fk);
+    if (g_class_init) g_class_init(fk);
 
     const uint32_t ins[8] = {
         0xF9400806, // ldr x6,[x0,#16]
@@ -629,12 +773,52 @@ static void handle_input_event(const struct input_event &ie) {
     }
 }
 
+// pipe 里的字节可能被拆分，需要攒够一个 input_event 再处理
+static uint8_t g_evbuf[4096];
+static size_t g_evn = 0;
+
+static void feed_events(const uint8_t *data, size_t len) {
+    if (g_evn + len > sizeof(g_evbuf)) g_evn = 0;
+    memcpy(g_evbuf + g_evn, data, len);
+    g_evn += len;
+    size_t off = 0;
+    while (g_evn - off >= sizeof(struct input_event)) {
+        struct input_event ie;
+        memcpy(&ie, g_evbuf + off, sizeof(ie));
+        handle_input_event(ie);
+        off += sizeof(ie);
+    }
+    if (off) {
+        memmove(g_evbuf, g_evbuf + off, g_evn - off);
+        g_evn -= off;
+    }
+}
+
 static void input_thread() {
+    int fails = 0;
+    // 起线程前先丢弃 pipe 里积压的陈旧事件（init 期间没人读）
+    if (g_pad_fd >= 0) {
+        fcntl(g_pad_fd, F_SETFL, O_NONBLOCK);
+        uint8_t junk[2048];
+        int drained = 0;
+        while (read(g_pad_fd, junk, sizeof(junk)) > 0) drained++;
+        if (drained) LOGI("input: drained %d stale chunks", drained);
+    }
     while (g_running.load()) {
         if (g_pad_fd < 0) {
             g_pad_fd = companion_get_fd();
-            if (g_pad_fd < 0) { usleep(1000 * 1000); continue; }
-            LOGI("input fd=%d", g_pad_fd);
+            if (g_pad_fd < 0) {
+                if (++fails >= 3) {
+                    LOGE("input: companion unreachable after specialization, give up");
+                    return;
+                }
+                usleep(1000 * 1000);
+                continue;
+            }
+            fails = 0;
+            g_evn = 0;
+            fcntl(g_pad_fd, F_SETFL, O_NONBLOCK);
+            LOGI("input pipe fd=%d", g_pad_fd);
         }
         int ep = epoll_create1(EPOLL_CLOEXEC);
         if (ep < 0) { close(g_pad_fd); g_pad_fd = -1; usleep(1000 * 1000); continue; }
@@ -649,14 +833,15 @@ static void input_thread() {
             int n = epoll_wait(ep, evs, 4, 1000);
             if (n < 0) { if (errno == EINTR) continue; dead = true; break; }
             for (int i = 0; i < n; i++) {
-                if (evs[i].events & (EPOLLHUP | EPOLLERR)) { dead = true; break; }
+                if (evs[i].events & EPOLLHUP) { LOGI("input pipe closed"); dead = true; break; }
+                if (evs[i].events & EPOLLERR) { LOGE("input pipe error"); dead = true; break; }
                 if (evs[i].events & EPOLLIN) {
-                    struct input_event ies[16];
-                    ssize_t rd = read(g_pad_fd, ies, sizeof(ies));
-                    if (rd > 0) {
-                        size_t cnt = (size_t) rd / sizeof(struct input_event);
-                        for (size_t k = 0; k < cnt; k++) handle_input_event(ies[k]);
-                    } else if (rd < 0 && (errno == ENODEV || errno == EIO)) {
+                    uint8_t rbuf[2048];
+                    ssize_t rd = read(g_pad_fd, rbuf, sizeof(rbuf));
+                    if (rd > 0) feed_events(rbuf, (size_t) rd);
+                    else if (rd == 0) { LOGI("input pipe eof"); dead = true; break; }
+                    else if (errno != EAGAIN && errno != EINTR) {
+                        LOGE("input read err=%d", errno);
                         dead = true; break;
                     }
                 }
@@ -664,7 +849,7 @@ static void input_thread() {
         }
         close(ep);
         if (g_pad_fd >= 0) { close(g_pad_fd); g_pad_fd = -1; }
-        if (dead) { LOGI("gamepad disconnected, retry"); usleep(500 * 1000); }
+        if (dead) { usleep(500 * 1000); }
     }
 }
 
@@ -1007,6 +1192,31 @@ static void inotify_thread() {
 }
 
 // ---------------- init ----------------
+// il2cpp 运行时未初始化时，il2cpp_thread_attach / il2cpp_domain_get 会空指针崩溃。
+// 所以先 hook il2cpp_init，等它真正跑完再去碰任何 il2cpp API。
+static std::atomic<bool> g_runtime_ready{false};
+static void *g_il2cpp_init_orig = nullptr;
+static void *g_il2cpp_init_addr = nullptr;
+
+static void *g_il2cpp_init16_orig = nullptr;
+
+static int il2cpp_init_hook(const char *domain_name) {
+    int r = -1;
+    if (g_il2cpp_init_orig) r = ((int (*)(const char *)) g_il2cpp_init_orig)(domain_name);
+    LOGI("il2cpp_init returned %d", r);
+    g_runtime_ready = true;
+    return r;
+}
+
+// Unity 6 的 Android 运行时实际调用的是 UTF-16 版本
+static int il2cpp_init16_hook(const uint16_t *domain_name) {
+    int r = -1;
+    if (g_il2cpp_init16_orig) r = ((int (*)(const uint16_t *)) g_il2cpp_init16_orig)(domain_name);
+    LOGI("il2cpp_init_utf16 returned %d", r);
+    g_runtime_ready = true;
+    return r;
+}
+
 static void init_thread() {
     if (g_pad_fd < 0 && g_companion_sock >= 0) {
         g_pad_fd = companion_get_fd();
@@ -1014,10 +1224,63 @@ static void init_thread() {
     }
     if (!wait_and_open_il2cpp()) { LOGE("libil2cpp not loaded"); return; }
     if (!bind_syms()) return;
+
+    {
+        void *g1 = g_il2cpp_base ? *(void **) ((char *) g_il2cpp_base + 0x42e0238) : nullptr;
+        void *g2 = g_il2cpp_base ? *(void **) ((char *) g_il2cpp_base + 0x42e0320) : nullptr;
+        LOGI("base=%p s_domain=%p tls=%p", g_il2cpp_base, g1, g2);
+    }
+
+    int err = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, true);
+    LOGI("shadowhook_init err=%d", err);
+
+    // 用地址 hook（不经过 linker 符号查找）：等运行时真正初始化完再碰 il2cpp。
+    // il2cpp_init 和 il2cpp_init_utf16 两个都挂：Unity 6 走的是 utf16 那个。
+    g_il2cpp_init_addr = dlsym(g_libil2cpp, "il2cpp_init");
+    void *stub1 = nullptr;
+    if (g_il2cpp_init_addr)
+        stub1 = shadowhook_hook_func_addr(g_il2cpp_init_addr, (void *) il2cpp_init_hook,
+                                          &g_il2cpp_init_orig);
+    void *init16_addr = dlsym(g_libil2cpp, "il2cpp_init_utf16");
+    void *stub2 = nullptr;
+    if (init16_addr)
+        stub2 = shadowhook_hook_func_addr(init16_addr, (void *) il2cpp_init16_hook,
+                                          &g_il2cpp_init16_orig);
+    LOGI("init hook: plain=%p/%p utf16=%p/%p", stub1, g_il2cpp_init_orig, stub2, g_il2cpp_init16_orig);
+
+    // 三重保险，任何一条不满足都不碰 il2cpp：
+    //   1) s_domain（il2cpp_domain_get 的第一步就是 cbnz 它，非空则直接返回，不会走会崩的懒创建分支）
+    //   2) 硬性时间地板 15s（游戏此时仍在加载，但 il2cpp 运行时早已完成初始化）
+    //   3) 首次满足后再静默 1s，等初始化收尾
+    int64_t t0 = now_ms();
+    bool domain_seen = false;
+    int64_t domain_at = 0;
+    for (int i = 0; i < 600; i++) {
+        int64_t el = now_ms() - t0;
+        void *dom = g_il2cpp_base ? *(void **) ((char *) g_il2cpp_base + 0x42e0238) : nullptr;
+        if (dom && !domain_seen) {
+            domain_seen = true;
+            domain_at = el;
+            LOGI("s_domain=%p at %.1fs (hook plain=%d utf16=%d)", dom, el / 1000.0,
+                 g_il2cpp_init_orig != nullptr, g_il2cpp_init16_orig != nullptr);
+        }
+        if (domain_seen && g_runtime_ready.load()) break;                 // il2cpp_init 钩子也命中了
+        if (domain_seen && el >= 15000 && el - domain_at >= 1000) break;  // 地板 + 静默期都满足
+        if (i % 25 == 0) LOGI("wait runtime %.0fs s_domain=%p", el / 1000.0, dom);
+        usleep(200 * 1000);
+    }
+    if (!domain_seen) { LOGE("s_domain never set in 120s, abort (no il2cpp call made)"); return; }
+    {
+        int64_t el = now_ms() - t0;
+        if (el < 15000) usleep((15000 - el) * 1000);
+    }
+    LOGI("runtime ready: calling domain_get");
+    if (!g_domain_get || !(g_domain = g_domain_get())) { LOGE("domain_get null, abort"); return; }
+
+    LOGI("runtime ready, resolving");
+
     if (!resolve_all()) return;
 
-    int err = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, false);
-    if (err != 0) LOGE("shadowhook_init err=%d", err);
     if (g_pih_update) {
         void *stub = shadowhook_hook_func_addr(g_pih_update, (void *) pih_update_hook, &g_pih_orig);
         if (!stub) LOGE("hook pih failed");
@@ -1091,6 +1354,7 @@ public:
             return;
         }
         std::thread(init_thread).detach();
+        LOGI("postAppSpecialize: init thread started");
     }
 };
 
