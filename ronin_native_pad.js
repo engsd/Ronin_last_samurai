@@ -55,6 +55,7 @@
     // 属性弹窗
     popupTs: 0, cardCount: 0, cardIndex: 0, navDir: 0, lastSelect: -1,
     radioInst: null, radioFn: null, popupSeen: null, highlightOk: false,
+    cardObjs: null, lastScale: 0,
     // 配置
     deadzone: 0.35, navThreshold: 0.6, invertY: true, moveScale: 1.0
   };
@@ -138,11 +139,17 @@
       U.fCh = new NativeFunction(U.ch, "pointer", ["pointer", "int"]);
       U.fNm = new NativeFunction(U.nm, "pointer", ["pointer"]);
       U.fGc = new NativeFunction(U.gc, "pointer", ["pointer", "pointer"]);
+      U.act = methodAddr(G, "get_activeInHierarchy", 0);
+      U.fAct = U.act ? new NativeFunction(U.act, "int", ["pointer"]) : null;
+      U.scale = methodAddr(T, "set_localScale", 1);
+      U.fScale = U.scale ? new NativeFunction(U.scale, "void", ["pointer", "float", "float", "float"]) : null;
       var img = getImage();
       U.radioCls = getClassIn(img, "Wine", "WineRadio");
       U.buttonCls = getClassIn(img, "Wine", "WineButton");
       U.tRadio = U.radioCls ? api.typeGetObject(api.classGetType(U.radioCls)) : null;
       U.tButton = U.buttonCls ? api.typeGetObject(api.classGetType(U.buttonCls)) : null;
+      U.click = U.buttonCls ? methodAddr(U.buttonCls, "ProcessClick", 0) : null;
+      U.fClick = U.click ? new NativeFunction(U.click, "void", ["pointer"]) : null;
       U.ready = true;
       return true;
     } catch (e) { STATE.lastErr = "initUnity: " + e; return false; }
@@ -166,6 +173,41 @@
       }
     } catch (e) {}
     return null;
+  }
+  function collectCards(tr, depth, parent, out, budget) {
+    if (!tr || tr.isNull() || depth > 7 || budget.n <= 0) return;
+    budget.n--;
+    try {
+      var go = U.fGo(tr);
+      var nm = U.fNm ? il2cppStr(U.fNm(go)) : "";
+      var inH = U.fAct ? U.fAct(go) : 1;
+      var wb = compOf(go, U.tButton);
+      if (wb && inH === 1 && parent.indexOf("AbilitySelect(Clone)") === 0) out.push({ wb: wb, tr: tr });
+      var cc = U.fCc(tr);
+      for (var i = 0; i < cc && budget.n > 0; i++) collectCards(U.fCh(tr, i), depth + 1, nm, out, budget);
+    } catch (e) {}
+  }
+  function applyCardScale() {
+    if (!U.fScale || !STATE.cardObjs || !STATE.cardObjs.length) return;
+    try {
+      for (var i = 0; i < STATE.cardObjs.length; i++) {
+        var s = (i === STATE.cardIndex) ? 1.12 : 1.0;
+        U.fScale(STATE.cardObjs[i].tr, s, s, 1.0);
+      }
+      STATE.highlightOk = true; STATE.lastScale = Date.now();
+    } catch (e) { STATE.highlightOk = false; STATE.lastErr = "scale: " + e; }
+  }
+  function confirmCard() {
+    STATE.lastSelect = STATE.cardIndex;
+    var ok = false;
+    try {
+      if (U.fClick && STATE.cardObjs && STATE.cardObjs[STATE.cardIndex] && STATE.cardObjs[STATE.cardIndex].wb) {
+        U.fClick(STATE.cardObjs[STATE.cardIndex].wb); ok = true;
+      }
+    } catch (e) { STATE.lastErr = "click: " + e; }
+    if (!ok && fn.select && POPUP && !POPUP.isNull()) {
+      try { fn.select(POPUP, STATE.cardIndex); } catch (e) {}
+    }
   }
   function dumpNodes(tr, depth, out, budget) {
     if (!tr || tr.isNull() || depth > 6 || budget.n <= 0) return;
@@ -310,42 +352,28 @@
   // ---------- 弹窗 ----------
   function onPopupFrame() {
     if (!POPUP || POPUP.isNull()) return;
-    if (STATE.popupSeen === POPUP.toString()) { readCandidates(); return; }
+    if (STATE.popupSeen === POPUP.toString()) {
+      readCandidates();
+      if (STATE.cardObjs && STATE.cardObjs.length && U.fScale && (Date.now() - (STATE.lastScale || 0) > 500)) applyCardScale();
+      return;
+    }
     STATE.popupSeen = POPUP.toString();
     STATE.cardIndex = 0; STATE.navDir = 0;
 
-    // 尝试找 WineRadio 作为高亮
+    // 收集激活的卡片容器 + 准备缩放高亮
     try {
       if (initUnity()) {
         var tr = U.fTr(POPUP);
-        var budget = { n: 400, radio: null };
-        var radio = findRadio(tr, 0, budget);
-        if (radio) {
-          STATE.radioInst = radio;
-          if (U.radioCls) {
-            var sr = methodAddr(U.radioCls, "SetRadio", 1);
-            if (sr) STATE.radioFn = new NativeFunction(sr, "void", ["pointer", "int"]);
-          }
-        }
-        // 读 WineRadio.Items 数量
-        if (STATE.radioInst && U.radioCls) {
-          var itemsF = fieldOf(U.radioCls, "Items");
-          if (itemsF) {
-            try {
-              var arr = STATE.radioInst.add(api.fldOff(itemsF)).readPointer();
-              if (arr && !arr.isNull()) STATE.cardCount = arr.add(0x18).readInt();
-            } catch (e) {}
-          }
-        }
-        // dump 层级（供调试，一次性）
-        try {
-          var nodes = []; dumpNodes(tr, 0, nodes, { n: 300 });
-          send({ type: "popup_ui", count: STATE.cardCount, radio: !!STATE.radioInst, nodes: nodes.slice(0, 80) });
-        } catch (e) {}
+        var cards = [];
+        collectCards(tr, 0, "", cards, { n: 500 });
+        STATE.cardObjs = cards;
+        if (cards.length > 0) STATE.cardCount = cards.length;
+        try { send({ type: "popup_ui", count: STATE.cardCount, radio: false, cards: cards.length }); } catch (e) {}
       }
     } catch (e) { STATE.lastErr = "onPopupFrame: " + e; }
 
     readCandidates();
+    STATE.cardIndex = 0;
     Q.push({ action: "HIGHLIGHT_CARD", value: 0, ts: Date.now() });
   }
 
@@ -407,24 +435,19 @@
         break;
       case "ATTACK_REPEAT_STOP": STATE.repeat.active = false; break;
       case "DEFEND_DOWN":
-        if (popupOpen() && fn.select && POPUP && !POPUP.isNull()) {          // 弹窗时 A = 确认选卡
-          STATE.lastSelect = STATE.cardIndex;
-          fn.select(POPUP, STATE.cardIndex);
-          break;
-        }
+        if (popupOpen()) { confirmCard(); break; }
         STATE.defKey = true; reconcileDefense(); break;
       case "DEFEND_UP": STATE.defKey = false; reconcileDefense(); break;
       case "DEFEND":
-        if (popupOpen() && fn.select && POPUP && !POPUP.isNull()) { STATE.lastSelect = STATE.cardIndex; fn.select(POPUP, STATE.cardIndex); break; }
+        if (popupOpen()) { confirmCard(); break; }
         STATE.defKey = true; reconcileDefense(); STATE.defKey = false; reconcileDefense(); break;
       case "FEVER": if (fn.fever) fn.fever(HANDLER, 1); break;
       case "SKILL_1": { var a1 = getMAction(); if (!a1) throw new Error("mAction unresolved"); if (fn.heavy) fn.heavy(a1); break; }
       case "SKILL_2": { var a2 = getMAction(); if (!a2) throw new Error("mAction unresolved"); if (fn.dash) fn.dash(a2); break; }
       case "RECONCILE": reconcileDefense(); break;
       case "HIGHLIGHT_CARD":
-        if (STATE.radioFn && STATE.radioInst && !STATE.radioInst.isNull()) {
-          try { STATE.radioFn(STATE.radioInst, value | 0); STATE.highlightOk = true; } catch (e) { STATE.highlightOk = false; }
-        }
+        STATE.cardIndex = value | 0;
+        applyCardScale();
         break;
       case "SELECT_CARD":
         if (fn.select && POPUP && !POPUP.isNull()) { STATE.lastSelect = value | 0; fn.select(POPUP, value | 0); }
@@ -511,7 +534,8 @@
         delegateInstalled: STATE.delegateInstalled, delegateCalls: calls,
         repeat: STATE.repeat.active,
         popupOpen: popupOpen(), cardCount: STATE.cardCount, cardIndex: STATE.cardIndex,
-        hasRadio: !!STATE.radioInst, highlightOk: STATE.highlightOk, lastSelect: STATE.lastSelect
+        hasRadio: !!STATE.radioInst, highlightOk: STATE.highlightOk, lastSelect: STATE.lastSelect,
+        cards: STATE.cardObjs ? STATE.cardObjs.length : 0
       };
     },
     pushEvent: function (action, value) { Q.push({ action: action, value: value, ts: Date.now() }); STATE.queue = Q.length; return Q.length; },
