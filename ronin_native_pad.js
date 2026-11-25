@@ -263,6 +263,9 @@
       var top = fn.topLayer(MANAGER);
       if (!top || top.isNull()) return [];
       var tr = U.fTr(top);
+      var tk = api.objClass ? api.objClass(top) : null;
+      var tcname = tk ? rs(api.clsName(tk)) : "";
+      var isMain = (tcname === "LobbyUI" || tcname === "HomeUI");
       var all = [];
       collectButtons(tr, 0, "", all, { n: 1500 });
       STATE.battleBtn = null; STATE.battleBtnName = null;
@@ -280,7 +283,7 @@
       var groups = {}, best = null, bestN = 0;
       for (var j = 0; j < all.length; j++) { var p = all[j].parent; if (!groups[p]) groups[p] = []; groups[p].push(all[j]); }
       for (var g in groups) { if (groups[g].length > bestN) { best = groups[g]; bestN = groups[g].length; } }
-      var focus = (best && bestN >= 2) ? best : all;
+      var focus = isMain ? all : ((best && bestN >= 2) ? best : all);
       STATE.uiButtons = focus;
       if (STATE.uiIndex >= focus.length) STATE.uiIndex = 0;
       return focus;
@@ -288,7 +291,7 @@
   }
   function confirmSmart() {
     buildUiList();
-    if (STATE.confirmBtn && U.fClick) { try { U.fClick(STATE.confirmBtn); return true; } catch (e) {} }
+    if (STATE.isPopup && STATE.confirmBtn && U.fClick) { try { U.fClick(STATE.confirmBtn); return true; } catch (e) {} }
     return confirmUi();
   }
   // 轻量：只判断模式/顶层/主界面，不碰 UI 对象（避免悬空指针）
@@ -314,7 +317,7 @@
       if (popupOpen()) { STATE.uiMode = false; return; }
       var isPopup = cname.indexOf("Popup") >= 0;
       STATE.isPopup = isPopup;
-      STATE.uiMode = !STATE.homeActive && (isPopup || (now - STATE.lastPlayerUpdate > 300));
+      STATE.uiMode = (isPopup || (now - STATE.lastPlayerUpdate > 300));
     } catch (e) { STATE.lastErr = "scanUI: " + e; }
   }
   function findLabel(tr, depth, budget) {
