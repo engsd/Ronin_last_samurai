@@ -1,0 +1,88 @@
+这是一份专为你与你的 ADB 自动化 AI 助手协同执行而编写的项目工程计划书。你可以直接将整篇文档复制发给你的 AI 助手作为上下文基准。
+《浪人：末代武士》原生手柄适配项目工程计划书（Frida 原型验证版）
+1. 环境与目标基线（System Baseline）
+以下关键路径与参数已由目标设备提取确认：
+ * 目标应用：浪人：末代武士（com.dreamotion.ronin），版本 2.20.780 (780)，架构 arm64。
+ * 应用安装路径（Base APK 所在目录）：
+   /data/app/~~laCCQ-CfUImH0RtIO5y3eQ==/com.dreamotion.ronin-fCj3oVXm0CbHb1mDQvFwDg==/
+ * 原生 JNI 库路径：
+   /data/app/~~laCCQ-CfUImH0RtIO5y3eQ==/com.dreamotion.ronin-fCj3oVXm0CbHb1mDQvFwDg==/lib/arm64
+ * 运行硬件与外设：联想拯救者 Y700 三代（已 Root）+ 联想 G7 Type-C 有线手柄。
+ * 现有工具栈：
+   * Android 端：MT 管理器（主力文件提取与本地编辑）、Root 权限。
+   * PC 端（已有）：Il2CppDumper-win-v6.7.46、dnSpy-net-win64。
+   * PC 端（新增必备工具标注）：
+     * [新增工具 1] frida-tools（PC 端 Python CLI）：用于注入 JS 脚本、实时打印日志与执行 RPC 调用。
+     * [新增工具 2] frida-server（Android arm64 版本）：需下载与 PC 端 frida 主版本号完全一致的 arm64 二进制文件，推送至设备 /data/local/tmp/ 运行。
+     * [新增工具 3] 文本/代码编辑器（如 VS Code）：用于检索 Il2CppDumper 导出的海量 dump.cs（dnSpy 仅适用于传统 Mono .dll，无法直接打开 Il2CppDumper 生成的 DummyDll 进行函数体反编译，故本项目中 dump.cs 需用支持正则搜索的代码编辑器查看）。
+2. 职责分工矩阵（Human vs. ADB AI Agent）
+为最大化执行效率，人机协作按以下边界切分：
+ * 你的核心任务（物理操作 & 视觉确认）：
+   * 在手机端使用 MT 管理器提取目标核心文件并传至 PC 工作目录（默认已完成）。
+   * 插拔联想 G7 手柄并按提示测试物理按键。
+   * 观察游戏内角色实际动作反馈（防御姿态、弹反、攻击、奥义触发是否正常）。
+ * ADB AI 助手核心任务（自动化命令 & 代码生成）：
+   * 部署并启动 frida-server，转发端口并校验进程注入状态。
+   * 执行 getevent 探测指令，自动识别联想 G7 手柄对应的 /dev/input/eventX 节点与各物理按键的 evdev 键码。
+   * 编写并维护自定义 JSON 映射配置、Python 键盘监听桥接脚本以及 Frida JS Hook 脚本。
+3. 分阶段实施路线图
+阶段一：符号表解析与目标 RVA 定位（PC 端静态分析）
+ * 提取核心输入文件：
+   * 从已提取的 base.apk（或 /lib/arm64 目录）中准备好 libil2cpp.so 与 assets/bin/Data/Managed/Metadata/global-metadata.dat。
+ * 导出 C# 伪代码头文件：
+   * 运行 Il2CppDumper-win-v6.7.46，依次选择 libil2cpp.so 和 global-metadata.dat。
+   * 在输出目录中获取核心产物：dump.cs 与 script.json。
+ * 检索战斗控制函数偏移（RVA）：
+   * 在代码编辑器中打开 dump.cs，重点检索以下三类核心接口并记录其 RVA 十六进制地址：
+     * 主循环挂钩点（必需）：战斗角色控制器（如 PlayerController / BattlePlayer）的 Update() 方法 RVA（用于在 Unity 主线程安全消费指令队列）。
+     * 防御/弹反控制（双态触发）：检索 Guard、Defend、Parry、OnPointerDown 等关键词，记录按下防御与松开防御的 RVA。
+     * 攻击与奥义（单次触发）：检索 Attack、Skill、Ultimate、SubWeapon 等关键词，记录对应方法的 RVA。
+> 阶段一验证标准：获得一份包含 Update、Defend(Down/Up)、Attack、Skill 至少 4 个有效 RVA 十六进制偏移的清单。
+> 
+阶段二：Frida 环境部署与联想 G7 手柄键码测绘（ADB AI 助手主导）
+请指示你的 ADB AI 助手 按顺序执行以下初始化操作：
+ * 部署与拉起 Frida Server：
+   * 将匹配的 frida-server-xx.x.x-android-arm64 推送到 /data/local/tmp/frida-server，赋予 755 权限并以 Root 后台启动。
+   * 执行 frida-ps -U 验证能否正常列出 com.dreamotion.ronin 进程。
+ * 探测联想 G7 Type-C 手柄底层节点与键值：
+   * 插入联想 G7 手柄后，由 AI 助手执行 adb shell getevent -p 查找包含 Gamepad / Lenovo / Xbox 关键字的 /dev/input/eventX 节点。
+   * 运行 adb shell getevent -l /dev/input/eventX，你依次按下手柄上的 A、B、X、Y、LB、RB、LT、RT，AI 助手自动抓取每个按键对应的十进制/十六进制 KEY 代码。
+> 阶段二验证标准：AI 助手输出一份《联想 G7 物理按键与 evdev 键码对照表》，且 frida-ps -U 可无报错连接设备。
+> 
+阶段三：编写“可定制 JSON 映射 + 线程安全 Frida 注入”原型
+由 ADB AI 助手 在 PC 工作目录创建以下三个核心文件，实现映射完全可定制化：
+ * 自定义按键映射表（g7_keymap.json）：
+   * 支持随时修改保存，定义物理键码到游戏抽象动作的绑定及触发模式（HOLD 长按格挡 vs TAP 瞬时触发）：
+   {
+  "device_keyword": "Lenovo|Xbox|GamePad",
+  "bindings": {
+    "BTN_SOUTH": { "action": "DEFEND", "mode": "HOLD", "desc": "A键-防御/一闪" },
+    "BTN_WEST":  { "action": "ATTACK", "mode": "TAP",  "desc": "X键-普通攻击" },
+    "BTN_NORTH": { "action": "ULTIMATE", "mode": "TAP", "desc": "Y键-奥义技能" },
+    "BTN_TL":    { "action": "SKILL_1", "mode": "TAP", "desc": "LB键-武器技能1" },
+    "BTN_TR":    { "action": "SKILL_2", "mode": "TAP", "desc": "RB键-武器技能2" }
+  }
+}
+
+ * Frida 核心 Hook 脚本（ronin_native_pad.js）：
+   * 挂钩阶段一找到的 PlayerController.Update 获取实时对象实例指针 this。
+   * 暴露 rpc.exports.sendAction(action, state) 接口，将外部传入的动作压入线程安全队列，在主线程 Update 中调用对应的 NativeFunction。
+ * PC 端 ADB 桥接监听器（bridge.py）：
+   * 读取 g7_keymap.json 配置。
+   * 通过 adb shell getevent -l 实时读取联想 G7 手柄事件流，匹配映射表后通过 Frida RPC 毫秒级推送至游戏进程。
+> 阶段三验证标准：完成全部代码编写且语法检查通过；关闭联想拯救者游戏助手内针对本游戏的“外设映射”开关以防冲突。
+> 
+阶段四：实机联调与手感调优（闭环验收）
+ * 注入运行：
+   * 启动《浪人：末代武士》进入训练场或第一关战斗界面。
+   * AI 助手运行 python bridge.py 附加到 com.dreamotion.ronin 进程（Attach 模式，避免启动期检测闪退）。
+ * 逐项功能验收：
+   * 点按测试：短按手柄 A 键，观察角色是否瞬间出刀格挡（验证“一闪”弹反判定）。
+   * 长按测试：按住手柄 A 键不放，观察角色是否保持防御姿态，松开后立即收刀。
+   * 连招与技能测试：测试 X 键普攻连击及 Y、LB、RB 技能释放是否流畅无卡死。
+ * 热更新改键测试：
+   * 在不重启游戏的情况下修改 g7_keymap.json（例如对调攻击与防御键位），重启 bridge.py 验证新键位立即生效。
+4. 风险控制与防踩坑提示
+ * 线程安全红线：Unity IL2CPP 逻辑严禁在非主线程直接调用，所有手柄事件必须经由队列在 Update 钩子内执行，否则必现随机崩溃。
+ * 学习版防检测策略：优先使用 Frida 的 Attach（附加到已运行进程） 模式而非 Spawn 模式启动游戏，可有效规避多数修改版 APK 启动初期的环境校验。
+ * 后续演进预留：当前阶段所有确认有效的 RVA 偏移与映射结构，在跑通后可直接无缝平移至 C++ Zygisk 模块，实现脱离 PC 独立运行。

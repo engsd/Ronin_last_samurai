@@ -1,0 +1,23 @@
+{
+  "_comment": "《浪人：末代武士》联想 G7 原生手柄映射。device_node=getevent 节点；bindings 键名=getevent -l 输出的事件名。修改后重启 bridge.py 即可生效（热替换）。",
+  "device_node": "/dev/input/event10",
+  "device_keyword": "GAMESIR Legion Gaming Controller G7",
+  "gadget_port": 27099,
+  "bindings": {
+    "BTN_GAMEPAD": { "action": "DEFEND",  "mode": "HOLD", "desc": "A键(0x130/BTN_SOUTH) - 防御/一闪：长按格挡，点按弹反" },
+    "BTN_NORTH":   { "action": "ATTACK",  "mode": "TAP",  "desc": "X键(0x133) - 普通攻击/连击" },
+    "BTN_WEST":    { "action": "FEVER",   "mode": "TAP",  "desc": "Y键(0x134) - 奥义/必杀(Fever)" },
+    "BTN_EAST":    { "action": "ATTACK",  "mode": "TAP",  "desc": "B键(0x131) - 普通攻击(备用)" },
+    "BTN_TL":      { "action": "SKILL_1", "mode": "TAP",  "desc": "LB键(0x136) - 重击" },
+    "BTN_TR":      { "action": "DEFEND",  "mode": "HOLD", "desc": "RB键(0x137) - 格挡/一闪：长按格挡，轻点弹反" },
+    "BTN_TL2":     { "action": "SKILL_1", "mode": "TAP",  "desc": "LT键(0x138) - 重击(扳机)" },
+    "BTN_TR2":     { "action": "ATTACK",  "mode": "TAP",  "desc": "RT键(0x139) - 普通攻击" }
+  },
+  "aliases": {
+    "BTN_SOUTH": "BTN_GAMEPAD",
+    "BTN_C": "BTN_EAST",
+    "BTN_Z": "BTN_WEST",
+    "BTN_SELECT": "BTN_THUMBL",
+    "BTN_START": "BTN_START"
+  }
+}

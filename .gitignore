@@ -1,0 +1,21 @@
+# ---- 依赖/缓存 ----
+.venv/
+__pycache__/
+*.pyc
+
+# ---- 运行日志 ----
+logs/
+
+# ---- 大型静态分析产物（不入库）----
+analysis/input/
+analysis/dump/
+
+# ---- 工具二进制（不入库，按需下载）----
+tools/libgadget.so
+tools/frida-server
+*.xz
+Il2CppDumper-win-v6.7.46/
+dnSpy-net-win64/
+
+# ---- 设备上提取的他人脚本（本地参考，不入库）----
+reference/

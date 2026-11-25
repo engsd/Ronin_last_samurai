@@ -1,0 +1,46 @@
+AGENT TASK SPECIFICATION 《浪人：末代武士》原生手柄适配（Frida 原型）
+1. 环境上下文与约束（Environment Context）
+  目标进程：com.dreamotion.ronin（版本 2.20.780，架构 arm64-v8a）
+  APK 与库路径：dataapp~~laCCQ-CfUImH0RtIO5y3eQ==com.dreamotion.ronin-fCj3oVXm0CbHb1mDQvFwDg==（原生库位于该目录下的 libarm64）
+  设备状态：Android 设备已 Root（联想 Y700 三代），已连接 USBADB，外接 Type-C 有线手柄（联想 G7）。
+  核心架构约束：
+    禁止使用屏幕坐标模拟点击（Touch Injection），必须通过拦截 Linux evdev 输入事件并主动调用 libil2cpp.so 内部战斗控制函数实现原生响应。
+    线程安全强制约束：Unity IL2CPP 逻辑严禁在后台线程调用，必须将手柄事件入队，并在游戏主线程 Update() 钩子内消费执行。
+    进程附加模式：使用 Frida Attach 模式挂载已运行的游戏进程，禁止使用 Spawn 模式重启游戏（规避启动期检测）。
+    可定制化映射：物理按键与游戏动作的绑定必须完全由外部 g7_keymap.json 配置文件驱动，支持不改核心代码热替换。
+2. AI 助手执行清单（Execution Pipeline）
+Task 1：环境探测与 Frida Server 部署
+  执行 adb devices 与 adb shell su -c id 验证 Root 权限。
+  检查 PC 端 frida --version，确认设备 datalocaltmp 下是否存在匹配的 arm64 版 frida-server。若缺失或版本不匹配，提示用户或自动下载对应版本推送至 datalocaltmpfrida-server，赋予 chmod 755 并以后台守护进程启动。
+  验证 frida-ps -U 能够正常输出进程列表。
+Task 2：联想 G7 手柄节点识别与键码映射测绘
+  执行 adb shell su -c getevent -p，解析输出日志，自动锁定包含 Gamepad、Lenovo、Xbox 或 Microsoft 特征且具备 EV_KEY 能力的 devinputeventX 节点路径。
+  启动 adb shell su -c getevent -l devinputeventX 监听，提示用户依次按下手柄的 A、B、X、Y、LB、RB、LT、RT、十字键、摇杆按下，实时捕获并记录各按键的 BTN_  KEY_ 符号名称及十六进制键码，生成键值清单。
+Task 3：辅助检索 dump.cs 锁定目标 RVA（用户提取完成后触发）
+  当用户提供 Il2CppDumper 生成的 dump.cs 路径后，编写正则检索脚本，在 dump.cs 中筛选并提取以下 4 类核心方法的 RVA 偏移地址、方法签名及所属类名：
+    玩家战斗控制器主循环：Update()（用于获取 this 实例指针及主线程同步消费队列）。
+    防御弹反控制（需支持按下与抬起双态）：匹配 Defend、Guard、Parry、OnPointerDownOnPointerUp 相关方法。
+    普通攻击：匹配 Attack、NormalAttack、OnClickAttack 相关方法。
+    奥义与武器技能：匹配 Skill、Ultimate、SpecialAttack、SubWeapon 相关方法。
+  输出候选 RVA 列表供确认并填入脚本配置。
+Task 4：构建全套运行工程文件
+在当前 PC 工作目录下生成以下 3 个独立文件：
+  g7_keymap.json（可定制映射配置文件）
+    结构需支持 device_node（或设备关键字自动匹配）以及 mappings 字典。
+    每个按键条目包含 action（如 DEFEND、ATTACK、ULTIMATE、SKILL_1、SKILL_2）和 trigger_mode（HOLD 用于防御按下抬起双态触发，TAP 用于攻击技能单次按下触发）。
+  ronin_native_pad.js（Frida 注入核心脚本）
+    动态获取 libil2cpp.so 基址，根据传入的 RVA 配置初始化 NativeFunction 指针。
+    Interceptor.attach 挂载至玩家控制器的 Update 函数：保存最新的 args[0] 作为活跃对象指针，循环弹出指令队列并按 action 分发调用原生方法。
+    暴露 rpc.exports.pushEvent(action, value) 供外部桥接脚本投递事件，并捕获异常防止因指针失效导致游戏崩溃。
+  bridge.py（PC 端 ADB 输入监听与 RPC 桥接器）
+    加载 g7_keymap.json，自动探测手柄 devinputeventX 节点。
+    建立与 com.dreamotion.ronin 进程的 Frida Attach 会话，加载 ronin_native_pad.js 并下发 RVA 配置。
+    启动子进程读取 adb shell su -c getevent -l event_node 标准输出，过滤 EV_KEY 的 DOWN (1) 与 UP (0) 事件（忽略长按连发 2），查表转换后实时调用 script.exports.push_event()。
+    支持 Ctrl+C 安全退出并自动释放 Frida 会话与 ADB 子进程。
+Task 5：联机启动与实时调试排错
+  确认游戏已在设备前台进入战斗场景后，运行 python bridge.py。
+  监控控制台输出，验证 PlayerController 实例指针非空且按键事件准确映射至对应 NativeFunction。
+  若出现某项动作无响应或触发异常，协助切换备选候选 RVA 进行热重载验证，直至防御（点按一闪长按格挡）、普攻、奥义与技能全部闭环跑通。
+3. 交付标准（Definition of Done）
+  g7_keymap.json 修改键位后，重启 bridge.py 即可生效，无需重新编译或重启游戏。
+  手柄按键触发游戏动作无明显延迟，长按防御与松开收刀状态同步准确，战斗中无内存崩溃或卡死。
