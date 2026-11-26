@@ -1,6 +1,6 @@
 id=ronin_native_pad
 name=Ronin Native Gamepad (Zygisk)
-version=v2.0
-versionCode=11
+version=v2.2
+versionCode=13
 author=ronin-pad
 description=原生手柄适配：Zygisk companion 通过 SCM_RIGHTS 传 /dev/input fd；ShadowHook 挂 PlayerInputHandler.Update / LUILayerManager.Update；支持战斗输入、摇杆防御移动、UI 焦点与主界面 X=战斗。

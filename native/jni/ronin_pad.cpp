@@ -486,83 +486,87 @@ static bool is_battle_label(const std::u16string &s) {
 // 不能依赖 dlopen("libil2cpp.so")：本 .so 是 Zygisk 注入的，不属于任何 linker
 // namespace，按 so 名查找会落到默认 namespace 而找不到 App 的 lib 目录。
 static void *g_il2cpp_base = nullptr;
+static uintptr_t g_text_lo = 0, g_text_hi = 0;   // libil2cpp 可执行段范围（校验 RVA）
+static void *g_bases[4];                          // 内存中 libil2cpp 的所有副本基址
+static int g_base_n = 0;
 
-static int phdr_find_cb(struct dl_phdr_info *info, size_t, void *data) {
+static int phdr_collect_cb(struct dl_phdr_info *info, size_t, void *) {
     if (!info->dlpi_name || !info->dlpi_name[0]) return 0;
     if (!strstr(info->dlpi_name, "libil2cpp.so")) return 0;
-    snprintf((char *) data, 512, "%s", info->dlpi_name);
-    g_il2cpp_base = (void *) info->dlpi_addr;
-    return 1;
+    for (int i = 0; i < g_base_n; i++)
+        if (g_bases[i] == (void *) info->dlpi_addr) return 0;         // 去重
+    uintptr_t lo = 0, hi = 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
+        uintptr_t l = (uintptr_t) info->dlpi_addr + ph->p_vaddr;
+        uintptr_t h = l + ph->p_memsz;
+        if (!lo || l < lo) lo = l;
+        if (h > hi) hi = h;
+    }
+    if (!lo) return 0;                                                // 没可执行段的不算
+    if (g_base_n < 4) g_bases[g_base_n++] = (void *) info->dlpi_addr;
+    if (!g_il2cpp_base) { g_il2cpp_base = (void *) info->dlpi_addr; g_text_lo = lo; g_text_hi = hi; }
+    LOGI("libil2cpp copy #%d base=%p text=[%p,%p)", g_base_n, (void *) info->dlpi_addr,
+         (void *) lo, (void *) hi);
+    return 0;
 }
 
-static bool find_il2cpp_path(char *out, size_t cap) {
-    (void) cap;
-    out[0] = 0;
-    g_il2cpp_base = nullptr;
-    dl_iterate_phdr(phdr_find_cb, out);
-    return out[0] != 0;
-}
-
-
-
-static bool wait_and_open_il2cpp() {
+// 只检测 libil2cpp 是否已映射 + 收集 base。绝不 dlopen（dlopen 会在本模块的
+// linker namespace 里映射出第二份未初始化的副本，dlsym 拿到的就是那份的死符号）。
+static bool wait_libil2cpp() {
     for (int i = 0; i < 600; i++) {
-        char path[512];
-        if (find_il2cpp_path(path, sizeof(path))) {
-            dlerror();
-            g_libil2cpp = dlopen(path, RTLD_NOW);
-            if (!g_libil2cpp) {
-                LOGE("dlopen(%s) failed: %s", path, dlerror() ? dlerror() : "?");
-                dlerror();
-                g_libil2cpp = dlopen("libil2cpp.so", RTLD_NOW);
-                if (!g_libil2cpp)
-                    LOGE("dlopen by soname failed: %s", dlerror() ? dlerror() : "?");
-            }
-            if (g_libil2cpp) {
-                LOGI("il2cpp opened: %s", path);
-                return true;
-            }
-        } else if (i % 25 == 0) {
-            LOGI("waiting libil2cpp... %d", i);
-        }
+        g_base_n = 0;
+        g_il2cpp_base = nullptr;
+        g_text_lo = g_text_hi = 0;
+        dl_iterate_phdr(phdr_collect_cb, nullptr);
+        if (g_base_n > 0) return true;
         usleep(200 * 1000);
     }
     return false;
 }
 
-static bool bind_syms() {
-// 句柄失败时退回全局符号表（libil2cpp 若以 RTLD_GLOBAL 加载则可直接命中）
-#define BIND(var, name) do { \
-        var = (decltype(var)) dlsym(g_libil2cpp, name); \
-        if (!var) var = (decltype(var)) dlsym(RTLD_DEFAULT, name); \
-        if (!var) { LOGE("missing %s (%s)", name, dlerror() ? dlerror() : "?"); return false; } \
-    } while (0)
-    BIND(g_domain_get, "il2cpp_domain_get");
-    BIND(g_thread_attach, "il2cpp_thread_attach");
-    BIND(g_domain_get_assemblies, "il2cpp_domain_get_assemblies");
-    BIND(g_assembly_get_image, "il2cpp_assembly_get_image");
-    BIND(g_image_get_name, "il2cpp_image_get_name");
-    BIND(g_class_from_name, "il2cpp_class_from_name");
-    // Unity 6 已移除 il2cpp_class_init，改名为 il2cpp_runtime_class_init；再没有则降级为不显式初始化
-    g_class_init = (decltype(g_class_init)) dlsym(g_libil2cpp, "il2cpp_class_init");
-    if (!g_class_init)
-        g_class_init = (decltype(g_class_init)) dlsym(g_libil2cpp, "il2cpp_runtime_class_init");
-    if (!g_class_init)
-        LOGE("no class_init symbol, rely on implicit init");
-    BIND(g_class_get_name, "il2cpp_class_get_name");
-    BIND(g_class_get_fields, "il2cpp_class_get_fields");
-    BIND(g_field_get_name, "il2cpp_field_get_name");
-    BIND(g_field_get_offset, "il2cpp_field_get_offset");
-    BIND(g_field_get_type, "il2cpp_field_get_type");
-    BIND(g_class_from_type, "il2cpp_class_from_il2cpp_type");
-    BIND(g_class_get_type, "il2cpp_class_get_type");
-    BIND(g_type_get_object, "il2cpp_type_get_object");
-    BIND(g_object_new, "il2cpp_object_new");
-    BIND(g_object_get_class, "il2cpp_object_get_class");
-    BIND(g_gchandle_new, "il2cpp_gchandle_new");
-    BIND(g_wbarrier, "il2cpp_gc_wbarrier_set_field");
-    BIND(g_class_get_method_from_name, "il2cpp_class_get_method_from_name");
-#undef BIND
+// 读 s_domain（il2cpp_domain_get 第一步检查的指针）：非空才说明这份副本真的跑起来了
+static void *copy_s_domain(void *base) {
+    if (!base) return nullptr;
+    return *(void **) ((char *) base + 0x42e0238);
+}
+
+static void *pick_runtime_base(void *hint) {
+    if (hint && copy_s_domain(hint)) return hint;
+    for (int i = 0; i < g_base_n; i++)
+        if (copy_s_domain(g_bases[i])) return g_bases[i];
+    return nullptr;
+}
+
+
+static bool bind_syms(void *base) {
+    // 全部走 base + 静态偏移（llvm-readelf --dyn-syms libil2cpp.so 提取），
+    // 不 dlopen / 不 dlsym —— 避免第二份未初始化副本。
+    if (!base) return false;
+#define BIND_RVA(var, rva) var = (decltype(var)) ((char *) base + (rva))
+    BIND_RVA(g_domain_get, 0x1b014e8);
+    BIND_RVA(g_thread_attach, 0x1b01944);
+    BIND_RVA(g_domain_get_assemblies, 0x1b014f4);
+    BIND_RVA(g_assembly_get_image, 0x1b00fec);
+    BIND_RVA(g_image_get_name, 0x1b01bc0);
+    BIND_RVA(g_class_from_name, 0x1b01024);
+    BIND_RVA(g_class_init, 0x1b01910);                     // il2cpp_runtime_class_init
+    BIND_RVA(g_class_get_name, 0x1b01050);
+    BIND_RVA(g_class_get_fields, 0x1b01030);
+    BIND_RVA(g_field_get_name, 0x1b016a0);
+    BIND_RVA(g_field_get_offset, 0x1b016c0);
+    BIND_RVA(g_field_get_type, 0x1b016c4);
+    BIND_RVA(g_class_from_type, 0x1b0101c);                // il2cpp_class_from_il2cpp_type
+    BIND_RVA(g_class_get_type, 0x1b010cc);
+    BIND_RVA(g_type_get_object, 0x1b01998);
+    BIND_RVA(g_object_new, 0x1b018c4);
+    BIND_RVA(g_object_get_class, 0x1b018b8);
+    BIND_RVA(g_gchandle_new, 0x1b01760);
+    BIND_RVA(g_wbarrier, 0x1b017c4);
+    BIND_RVA(g_class_get_method_from_name, 0x1b0104c);
+#undef BIND_RVA
+    LOGI("bind_syms by rva ok, base=%p", base);
     return true;
 }
 
@@ -1151,7 +1155,43 @@ static void drain_ui(void *lm) {
 }
 
 // ---------------- hooks ----------------
+// 关键：所有 il2cpp API 调用都必须发生在 Unity 主线程（这两个钩子内），
+// 后台 init 线程只做 dlsym / 挂钩，绝不调用任何 il2cpp_* 导出函数。
+static std::atomic<int> g_init_state{0};   // 0=未做 1=进行中 2=完成 -1=失败
+static std::atomic<void *> g_hook_base{nullptr};   // 触发钩子的那份副本基址
+
+static void resolve_once_on_main() {
+    if (g_init_state.load() != 0) return;
+    int expect = 0;
+    if (!g_init_state.compare_exchange_strong(expect, 1)) return;
+    int64_t t = now_ms();
+
+    // 选对副本：优先"触发钩子的那份"，其次任一 s_domain 非空的副本
+    void *base = pick_runtime_base(g_hook_base.load());
+    if (!base) {
+        LOGE("no initialized libil2cpp copy found (s_domain all null), stay passive");
+        g_init_state = -1;
+        return;
+    }
+    if (!bind_syms(base)) { g_init_state = -1; return; }
+    bool ok = resolve_all();
+    if (ok) {
+        build_delegate();
+        g_init_state = 2;
+        LOGI("main-thread resolve OK (%lld ms) pih=%p lm=%p", (long long) (now_ms() - t),
+             g_pih_update, g_lm_update);
+    } else {
+        g_init_state = -1;
+        LOGE("main-thread resolve FAILED, stay passive (%lld ms)", (long long) (now_ms() - t));
+    }
+}
+
 static void pih_update_hook(void *self, float dt) {
+    if (g_init_state.load() != 2) {
+        resolve_once_on_main();
+        if (g_pih_orig) ((void (*)(void *, float)) g_pih_orig)(self, dt);   // 未就绪：只透传
+        return;
+    }
     g_last_player_update = now_ms();
     install_delegate(self);
     if (g_pih_orig) ((void (*)(void *, float)) g_pih_orig)(self, dt);
@@ -1160,6 +1200,11 @@ static void pih_update_hook(void *self, float dt) {
 }
 
 static void lm_update_hook(void *self) {
+    if (g_init_state.load() != 2) {
+        resolve_once_on_main();
+        if (g_lm_orig) ((void (*)(void *)) g_lm_orig)(self);
+        return;
+    }
     update_ui_mode(self);
     if (g_lm_orig) ((void (*)(void *)) g_lm_orig)(self);
     if (g_ui_mode.load() || g_home_active.load()) drain_ui(self);
@@ -1222,77 +1267,41 @@ static void init_thread() {
         g_pad_fd = companion_get_fd();
         if (g_pad_fd >= 0 && g_api) g_api->exemptFd(g_pad_fd);
     }
-    if (!wait_and_open_il2cpp()) { LOGE("libil2cpp not loaded"); return; }
-    if (!bind_syms()) return;
+    if (!wait_libil2cpp()) { LOGE("libil2cpp not mapped"); return; }
+    LOGI("libil2cpp copies=%d  #1.base=%p s_domain=%p  #2.base=%p s_domain=%p",
+         g_base_n, g_bases[0], copy_s_domain(g_bases[0]),
+         g_base_n > 1 ? g_bases[1] : nullptr, g_base_n > 1 ? copy_s_domain(g_bases[1]) : nullptr);
 
-    {
-        void *g1 = g_il2cpp_base ? *(void **) ((char *) g_il2cpp_base + 0x42e0238) : nullptr;
-        void *g2 = g_il2cpp_base ? *(void **) ((char *) g_il2cpp_base + 0x42e0320) : nullptr;
-        LOGI("base=%p s_domain=%p tls=%p", g_il2cpp_base, g1, g2);
-    }
+    int err = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, false);
+    LOGI("shadowhook_init err=%d base=%p text=[%p,%p)", err, g_il2cpp_base,
+         (void *) g_text_lo, (void *) g_text_hi);
 
-    int err = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, true);
-    LOGI("shadowhook_init err=%d", err);
+    // 等 3 秒让 il2cpp/Unity 走完自己的加载，然后按 RVA 挂两个主线程每帧入口。
+    // 这里不调用任何 il2cpp_* 函数（后台线程没有 Unity TLS 上下文）。
+    usleep(3 * 1000 * 1000);
 
-    // 用地址 hook（不经过 linker 符号查找）：等运行时真正初始化完再碰 il2cpp。
-    // il2cpp_init 和 il2cpp_init_utf16 两个都挂：Unity 6 走的是 utf16 那个。
-    g_il2cpp_init_addr = dlsym(g_libil2cpp, "il2cpp_init");
-    void *stub1 = nullptr;
-    if (g_il2cpp_init_addr)
-        stub1 = shadowhook_hook_func_addr(g_il2cpp_init_addr, (void *) il2cpp_init_hook,
-                                          &g_il2cpp_init_orig);
-    void *init16_addr = dlsym(g_libil2cpp, "il2cpp_init_utf16");
-    void *stub2 = nullptr;
-    if (init16_addr)
-        stub2 = shadowhook_hook_func_addr(init16_addr, (void *) il2cpp_init16_hook,
-                                          &g_il2cpp_init16_orig);
-    LOGI("init hook: plain=%p/%p utf16=%p/%p", stub1, g_il2cpp_init_orig, stub2, g_il2cpp_init16_orig);
-
-    // 三重保险，任何一条不满足都不碰 il2cpp：
-    //   1) s_domain（il2cpp_domain_get 的第一步就是 cbnz 它，非空则直接返回，不会走会崩的懒创建分支）
-    //   2) 硬性时间地板 15s（游戏此时仍在加载，但 il2cpp 运行时早已完成初始化）
-    //   3) 首次满足后再静默 1s，等初始化收尾
-    int64_t t0 = now_ms();
-    bool domain_seen = false;
-    int64_t domain_at = 0;
-    for (int i = 0; i < 600; i++) {
-        int64_t el = now_ms() - t0;
-        void *dom = g_il2cpp_base ? *(void **) ((char *) g_il2cpp_base + 0x42e0238) : nullptr;
-        if (dom && !domain_seen) {
-            domain_seen = true;
-            domain_at = el;
-            LOGI("s_domain=%p at %.1fs (hook plain=%d utf16=%d)", dom, el / 1000.0,
-                 g_il2cpp_init_orig != nullptr, g_il2cpp_init16_orig != nullptr);
+    struct { const char *name; uintptr_t rva; void *fn; void **orig; } T[2] = {
+        {"PlayerInputHandler.Update", 0x1d3eff8, (void *) pih_update_hook, &g_pih_orig},
+        {"LUILayerManager.Update",    0x1eadf20, (void *) lm_update_hook, &g_lm_orig},
+    };
+    int hooked = 0;
+    for (int c = 0; c < g_base_n; c++) {
+        for (int i = 0; i < 2; i++) {
+            uintptr_t addr = (uintptr_t) g_bases[c] + T[i].rva;
+            if (addr < g_text_lo || addr >= g_text_hi) {
+                LOGE("rva %s 0x%lx out of text, skip", T[i].name, (unsigned long) T[i].rva);
+                continue;
+            }
+            if (shadowhook_hook_func_addr((void *) addr, T[i].fn, T[i].orig)) {
+                hooked++;
+                g_hook_base.store(g_bases[c]);
+                LOGI("hook %s @%p OK (copy#%d) orig=%p", T[i].name, (void *) addr, c + 1, *T[i].orig);
+            } else {
+                LOGE("hook %s @%p FAILED err=%d", T[i].name, (void *) addr, shadowhook_get_errno());
+            }
         }
-        if (domain_seen && g_runtime_ready.load()) break;                 // il2cpp_init 钩子也命中了
-        if (domain_seen && el >= 15000 && el - domain_at >= 1000) break;  // 地板 + 静默期都满足
-        if (i % 25 == 0) LOGI("wait runtime %.0fs s_domain=%p", el / 1000.0, dom);
-        usleep(200 * 1000);
     }
-    if (!domain_seen) { LOGE("s_domain never set in 120s, abort (no il2cpp call made)"); return; }
-    {
-        int64_t el = now_ms() - t0;
-        if (el < 15000) usleep((15000 - el) * 1000);
-    }
-    LOGI("runtime ready: calling domain_get");
-    if (!g_domain_get || !(g_domain = g_domain_get())) { LOGE("domain_get null, abort"); return; }
-
-    LOGI("runtime ready, resolving");
-
-    if (!resolve_all()) return;
-
-    if (g_pih_update) {
-        void *stub = shadowhook_hook_func_addr(g_pih_update, (void *) pih_update_hook, &g_pih_orig);
-        if (!stub) LOGE("hook pih failed");
-        else LOGI("hook pih ok orig=%p", g_pih_orig);
-    }
-    if (g_lm_update) {
-        void *stub = shadowhook_hook_func_addr(g_lm_update, (void *) lm_update_hook, &g_lm_orig);
-        if (!stub) LOGE("hook lm failed");
-        else LOGI("hook lm ok orig=%p", g_lm_orig);
-    }
-
-    build_delegate();
+    LOGI("hooks installed=%d  resolve deferred to Unity main thread", hooked);
 
     keymap_ensure_default(CONFIG_PATH);
     {
