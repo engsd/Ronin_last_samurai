@@ -1,12 +1,22 @@
 import frida, time, sys, os
+import os as _os
+def _find_root():
+    d = _os.path.dirname(_os.path.abspath(__file__))
+    while d and not _os.path.isdir(_os.path.join(d, 'logs')):
+        p = _os.path.dirname(d)
+        if p == d: break
+        d = p
+    return d
+ROOT = _find_root()
+def P(*a): return _os.path.join(ROOT, *a)
 
-LOG = open("logs/live_test.log", "a", encoding="utf-8", buffering=1)
+LOG = open(P("logs","live_test.log"), "a", encoding="utf-8", buffering=1)
 def log(*a):
     s = "[%s] " % time.strftime("%H:%M:%S") + " ".join(str(x) for x in a)
     print(s, flush=True); LOG.write(s + "\n")
 
 def main():
-    src = open("ronin_native_pad.js", encoding="utf-8").read()
+    src = open(P("01_手柄模块","A_Frida原型","ronin_native_pad.js"), encoding="utf-8").read()
     dev = frida.get_device_manager().add_remote_device("127.0.0.1:27099")
     procs = dev.enumerate_processes()
     pid = procs[0].pid

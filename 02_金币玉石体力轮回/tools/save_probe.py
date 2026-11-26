@@ -1,8 +1,18 @@
 import frida, time, json, sys, io
-LOG = io.open('logs/save_probe.log','w',encoding='utf-8',buffering=1)
+import os as _os
+def _find_root():
+    d = _os.path.dirname(_os.path.abspath(__file__))
+    while d and not _os.path.isdir(_os.path.join(d, 'logs')):
+        p = _os.path.dirname(d)
+        if p == d: break
+        d = p
+    return d
+ROOT = _find_root()
+def P(*a): return _os.path.join(ROOT, *a)
+LOG = io.open(P('logs','save_probe.log'),'w',encoding='utf-8',buffering=1)
 def L(*a):
     LOG.write('[%s] '%time.strftime('%H:%M:%S')+' '.join(str(x) for x in a)+'\n')
-src = io.open('tools/save_probe.js',encoding='utf-8').read()
+src = io.open(P('02_金币玉石体力轮回','tools','save_probe.js'),encoding='utf-8').read()
 dev = frida.get_device_manager().add_remote_device('127.0.0.1:27099')
 pid = dev.enumerate_processes()[0].pid
 L('pid', pid)

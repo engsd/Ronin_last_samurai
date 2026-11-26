@@ -3,22 +3,21 @@
 __pycache__/
 *.pyc
 
-# ---- 运行日志 ----
+# ---- 运行时日志（各脚本按“仓库根/logs”约定写入）----
 logs/
 
-# ---- 大型静态分析产物（不入库）----
-analysis/input/
-analysis/dump/
+# ---- 大型静态分析产物（不入库，可随时用 Il2CppDumper 重生成）----
+_共享资产/analysis/input/
+_共享资产/analysis/dump/
 
 # ---- 工具二进制（不入库，按需下载）----
-tools/libgadget.so
-tools/frida-server
-*.xz
-Il2CppDumper-win-v6.7.46/
-dnSpy-net-win64/
+*/.xz
+_共享资产/frida/frida-server
+_共享资产/frida/frida-server.xz
+_共享资产/frida/libgadget.so
+_共享资产/Il2CppDumper-win-v6.7.46/
+_共享资产/dnSpy-net-win64/
 
-# ---- 设备上提取的他人脚本（本地参考，不入库）----
-reference/
-
-native/build/
-native/third_party/
+# ---- 构建中间产物（源码与最终 zip 入库）----
+01_手柄模块/B_Zygisk最终版/native/build/
+01_手柄模块/B_Zygisk最终版/native/third_party/

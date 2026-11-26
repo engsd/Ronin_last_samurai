@@ -1,0 +1,74 @@
+{
+    "version": 1,
+    "defaults": {
+        "enabled": true,
+        "process_scope": "main_and_child",
+        "start_up_delay_ms": 0,
+        "injected_libraries": [],
+        "child_gating": {
+            "enabled": false,
+            "mode": "freeze",
+            "injected_libraries": []
+        },
+        "gadget": {
+            "enabled": true,
+            "source_path": "/data/local/tmp/JsxposedXSo/libgadget.so"
+        }
+    },
+    "targets": [
+        {
+            "app_name": "com.tipsworks.android.pascalswager.google",
+            "enabled": true,
+            "process_scope": "main_and_child",
+            "injected_libraries": [],
+            "child_gating": {
+                "enabled": false,
+                "mode": "freeze",
+                "injected_libraries": []
+            },
+            "gadget": {
+                "enabled": true,
+                "source_path": "/data/local/tmp/JsxposedXSo/libgadget.so",
+                "frida_config": {
+                    "interaction": {
+                        "type": "script",
+                        "path": "/data/local/tmp/JsxposedXSo/talent_unlock.js"
+                    },
+                    "runtime": "qjs",
+                    "log": {
+                        "level": "info",
+                        "console": true
+                    }
+                }
+            }
+        },
+        {
+            "app_name": "com.dreamotion.ronin",
+            "enabled": true,
+            "process_scope": "main_and_child",
+            "injected_libraries": [],
+            "child_gating": {
+                "enabled": false,
+                "mode": "freeze",
+                "injected_libraries": []
+            },
+            "gadget": {
+                "enabled": true,
+                "source_path": "/data/local/tmp/JsxposedXSo/libgadget.so",
+                "frida_config": {
+                    "interaction": {
+                        "type": "listen",
+                        "address": "127.0.0.1",
+                        "port": 27099,
+                        "on_load": "resume"
+                    },
+                    "runtime": "qjs",
+                    "log": {
+                        "level": "info",
+                        "console": true
+                    }
+                }
+            }
+        }
+    ]
+}

@@ -1,5 +1,15 @@
 #!/usr/bin/env bash
 set -e
+# 无论从哪个目录调用，都先切到本脚本所在目录的上一级（= B_Zygisk最终版/），
+# 这样 native/ module/ build/ 这些相对路径始终成立。
+cd "$(dirname "$0")/.."
+
+# 目录搬迁后，旧的 CMakeCache 会记着不存在的源码路径 → 自动清掉重建
+_cached=$(grep -m1 '^CMAKE_HOME_DIRECTORY:INTERNAL=' native/build/CMakeCache.txt 2>/dev/null | cut -d= -f2-)
+if [ -n "$_cached" ] && [ ! -d "$_cached" ]; then
+  echo "[build] stale CMakeCache ($_cached) -> clean rebuild"
+  rm -rf native/build
+fi
 NDK="${NDK:-C:/Users/eng/AppData/Local/Android/Sdk/ndk/30.0.16248370}"
 CM="${CM:-C:/Users/eng/AppData/Local/Android/Sdk/cmake/4.1.2/bin}"
 "$CM/cmake.exe" -G Ninja -S native -B native/build \

@@ -1,8 +1,18 @@
 import frida, time, json, io, sys
-LOG = io.open('logs/persist_probe.log','w',encoding='utf-8',buffering=1)
+import os as _os
+def _find_root():
+    d = _os.path.dirname(_os.path.abspath(__file__))
+    while d and not _os.path.isdir(_os.path.join(d, 'logs')):
+        p = _os.path.dirname(d)
+        if p == d: break
+        d = p
+    return d
+ROOT = _find_root()
+def P(*a): return _os.path.join(ROOT, *a)
+LOG = io.open(P('logs','persist_probe.log'),'w',encoding='utf-8',buffering=1)
 def L(*a):
     LOG.write('[%s] '%time.strftime('%H:%M:%S')+' '.join(str(x) for x in a)+'\n')
-src = io.open('tools/persist_probe.js',encoding='utf-8').read()
+src = io.open(P('02_金币玉石体力轮回','tools','persist_probe.js'),encoding='utf-8').read()
 dev = frida.get_device_manager().add_remote_device('127.0.0.1:27099')
 s = dev.attach(dev.enumerate_processes()[0].pid); sc = s.create_script(src)
 def on_msg(m, d):
